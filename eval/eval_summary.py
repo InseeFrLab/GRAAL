@@ -49,6 +49,7 @@ import contextvars
 import json
 import logging
 import os
+import re
 import time
 from collections import Counter
 from datetime import datetime
@@ -141,6 +142,10 @@ def tool_calls(items) -> list[dict]:
     outputs = [str(getattr(i, "output", "")) for i in items if i.type == "tool_call_output_item"]
     for call, out in zip(calls, outputs):
         call["unknown_code"] = "not found" in out[:200]
+        if call["name"] == "search_notices":
+            # Codes renvoyés par la recherche, pour vérifier après coup si le bon code
+            # est sorti (et si l'agent a ensuite lu sa notice).
+            call["hits"] = list(dict.fromkeys(re.findall(r"'code': '([^']+)'", out)))
     return calls
 
 
@@ -369,7 +374,57 @@ def compute_metrics(rows: list[dict]) -> dict:
             1 for r in rows for c in r["tools"] if c.get("unknown_code")
         ),
         "tool_usage": dict(Counter(c["name"] for r in rows for c in r["tools"])),
+        "search": search_metrics(rows),
         "timing": timing_metrics(rows),
+    }
+
+
+def search_metrics(rows: list[dict]) -> dict:
+    """L'outil search_notices est-il appelé, sort-il le bon code, et l'agent suit-il ?
+
+    `gold_in_hits` : le label figure parmi les codes renvoyés par au moins une
+    recherche. L'exactitude y est donnée selon que l'agent a ensuite lu la notice du
+    label (get_code_information) ou non."""
+    searched = [r for r in rows if any(c["name"] == "search_notices" for c in r["tools"])]
+
+    def hits(r):
+        return {normalize(h) for c in r["tools"] for h in c.get("hits", [])}
+
+    def read_gold(r):
+        for c in r["tools"]:
+            if c["name"] == "get_code_information":
+                try:
+                    code = json.loads(c["arguments"] or "{}").get("code")
+                except json.JSONDecodeError:
+                    continue
+                if normalize(code) == normalize(r["gold"]):
+                    return True
+        return False
+
+    found = [r for r in searched if normalize(r["gold"]) in hits(r)]
+    found_read = [r for r in found if read_gold(r)]
+    found_unread = [r for r in found if not read_gold(r)]
+    return {
+        "rows_with_search": len(searched),
+        "share_with_search": round(len(searched) / len(rows), 3) if rows else 0,
+        "mean_terms": round(
+            sum(
+                len(json.loads(c["arguments"] or "{}").get("terms", []))
+                for r in searched
+                for c in r["tools"]
+                if c["name"] == "search_notices"
+            )
+            / max(len(searched), 1),
+            2,
+        ),
+        "gold_in_hits": len(found),
+        "accuracy_gold_in_hits_then_read": accuracy(found_read, "pred") if found_read else None,
+        "n_gold_in_hits_then_read": len(found_read),
+        "accuracy_gold_in_hits_not_read": accuracy(found_unread, "pred") if found_unread else None,
+        "n_gold_in_hits_not_read": len(found_unread),
+        "accuracy_without_search": accuracy([r for r in rows if r not in searched], "pred")
+        if len(searched) < len(rows)
+        else None,
     }
 
 
@@ -413,6 +468,9 @@ async def main() -> int:
     parser.add_argument(
         "--thinking", action="store_true", help="exploration avec thinking (plus lent)"
     )
+    parser.add_argument(
+        "--no-search", action="store_true", help="ablation : sans l'outil search_notices"
+    )
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
 
@@ -452,6 +510,7 @@ async def main() -> int:
         graph,
         summary_path=ensure_summary(args.summary, args.rebuild_summary),
         thinking=args.thinking,
+        search=not args.no_search,
     )
     verifier = MatchVerifier(graph) if args.verify else None
 

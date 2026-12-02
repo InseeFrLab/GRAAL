@@ -1,6 +1,7 @@
 import logging
 import math
 import os
+import unicodedata
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -150,6 +151,39 @@ def make_notice_tools(graph):
     return [function_tool(get_notices)]
 
 
+def make_search_tool(graph):
+    """Recherche plein texte dans les notices des codes terminaux.
+
+    Les outils de `make_tools` partent d'un code : l'agent ne lit que les notices des
+    branches où le résumé (qui ne donne que les intitulés) l'a déjà orienté. Quand le
+    mot du libellé n'est cité que dans la notice d'un code dont l'intitulé ne l'évoque
+    pas — « réflexologie » et « hypnothérapie » dans 86.96Y « médecine traditionnelle,
+    complémentaire et alternative » —, l'agent ne l'ouvre jamais et conclut ailleurs
+    (96.22Y, soins de beauté). Cet outil part du mot, pas du code. Batch, comme
+    `get_notices` : plusieurs termes en un seul tour.
+    """
+
+    def search_notices(terms: List[str]) -> Dict[str, Any]:
+        return {term: graph.search_notices(term) for term in terms}
+
+    search_notices.__doc__ = f"""
+        Cherche des mots dans les notices de tous les codes terminaux {NOMENCLATURE.summary_name}
+        (intitulé, règle d'affectation, « comprend », « comprend également », « ne comprend pas »).
+        Sans accents ni majuscules à respecter. Donnez des racines courtes pour couvrir les
+        variantes (ex: "réflexolog", "maréch", "conciergerie"), plusieurs termes en un seul appel.
+
+        Args:
+            terms: Mots ou racines à chercher (3 caractères au moins chacun).
+
+        Returns:
+            Pour chaque terme, les codes terminaux dont la notice le cite (au plus 12) : code,
+            nom, section où il apparaît ("intitulé", "comprend" ou "ne comprend pas") et
+            l'extrait de notice autour du mot. Une citation en « ne comprend pas » renvoie
+            le plus souvent vers le bon code, indiqué dans l'extrait.
+        """
+    return [function_tool(search_notices)]
+
+
 class Neo4JConfig(BaseModel):
     url: str
     username: str
@@ -195,6 +229,10 @@ class Graph:
             Tuple des tools de navigation avec état
         """
         return make_tools(self)
+
+    def get_search_tools(self):
+        """La recherche plein texte dans les notices (cf. `make_search_tool`)."""
+        return make_search_tool(self)
 
     def get_notice_tools(self):
         """Le seul outil des agents qui connaissent déjà la nomenclature (cf.
@@ -271,6 +309,69 @@ class Graph:
             if section and not any(section in seen for seen in sections):
                 sections.append(section)
         return "\n\n".join(sections)
+
+    # Sections cherchées par `search_notices`, dans l'ordre de priorité des résultats.
+    _SEARCH_SECTIONS = (
+        ("NAME", "intitulé"),
+        ("Implementation_rule", "comprend"),
+        ("Includes", "comprend"),
+        ("IncludesAlso", "comprend"),
+        ("Excludes", "ne comprend pas"),
+    )
+
+    @lru_cache(maxsize=1)
+    def _final_notices(self) -> Tuple[Tuple[Tuple[str, Any], ...], ...]:
+        query = """
+        MATCH (n) WHERE n.FINAL = 1
+        RETURN n.CODE AS CODE, n.NAME AS NAME, n.Implementation_rule AS Implementation_rule,
+               n.Includes AS Includes, n.IncludesAlso AS IncludesAlso, n.Excludes AS Excludes
+        ORDER BY n.CODE
+        """
+        return _freeze_list_of_dicts(self.graph.query(query))
+
+    @staticmethod
+    def _fold(text: str) -> str:
+        """Minuscules sans accents, caractère pour caractère : les positions trouvées
+        dans le texte replié valent dans le texte d'origine (pour l'extrait)."""
+        out = []
+        for ch in text:
+            base = unicodedata.normalize("NFD", ch)[0].lower()
+            out.append({"’": "'", "œ": "o"}.get(base, base))
+        return "".join(out)
+
+    def search_notices(self, term: str, limit: int = 12) -> List[Dict[str, str]]:
+        """Codes terminaux dont la notice cite `term` (sans accents ni casse), avec la
+        section où il apparaît et l'extrait autour. Intitulé et « comprend » avant
+        « ne comprend pas » ; une seule ligne par code, sur sa section la plus forte."""
+        needle = self._fold((term or "").strip())
+        if len(needle) < 3:
+            return [{"error": "terme trop court (3 caractères au moins)"}]
+        hits = []
+        for node in map(_unfreeze_dict, self._final_notices()):
+            for rank, (key, label) in enumerate(self._SEARCH_SECTIONS):
+                text = node.get(key) or ""
+                pos = self._fold(text).find(needle)
+                if pos < 0:
+                    continue
+                start, end = max(0, pos - 90), min(len(text), pos + len(needle) + 90)
+                extract = " ".join(text[start:end].split())
+                hits.append(
+                    (
+                        rank,
+                        node["CODE"],
+                        {
+                            "code": node["CODE"],
+                            "name": node.get("NAME"),
+                            "section": label,
+                            "extract": ("…" if start else "")
+                            + extract
+                            + ("…" if end < len(text) else ""),
+                        },
+                    )
+                )
+                break
+        hits.sort(key=lambda h: (h[0], h[1]))
+        return [h[2] for h in hits[:limit]] or [{"info": f"aucune notice ne cite « {term} »"}]
 
     def get_children(self, code: str) -> List[Dict[str, Any]]:
         """Retourne les enfants directs d'un code (niveau N+1)."""
@@ -382,6 +483,7 @@ class Graph:
         self._cached_get_siblings.cache_clear()
         self._cached_get_parent.cache_clear()
         self._cached_search_codes.cache_clear()
+        self._final_notices.cache_clear()
         self._cached_single_char_extensions.cache_clear()
 
     # ------------------------------------------------------------------

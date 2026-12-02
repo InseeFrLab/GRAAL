@@ -24,6 +24,11 @@ argument, plutôt que les outils du `Navigator` relatifs à une position courant
 modèle choisit directement quel code interroger, sans notion de position à faire
 évoluer pas à pas.
 
+S'y ajoute par défaut `search_notices` (cf. `make_search_tool`), qui part d'un mot
+plutôt que d'un code : sans lui, l'agent ne lisait que les notices des branches où les
+intitulés du résumé l'avaient orienté, et manquait les codes dont seule la notice cite
+l'activité. `search=False` le retire (ablation).
+
 Le résumé est chargé depuis un fichier texte pré-généré par `build_nace_summary.py`
 (pas recalculé à chaque appel). Le nom de la nomenclature et de l'objet classé viennent
 du profil `NOMENCLATURE` (cf. src.nomenclature) ; le profil `naf2025` reproduit les
@@ -46,10 +51,17 @@ DEFAULT_SUMMARY_PATH = "data/nace_summary.txt"
 
 class SummaryAgenticClassifier(BaseAgent):
     def __init__(
-        self, graph: Graph, summary_path: str = DEFAULT_SUMMARY_PATH, thinking: bool = False
+        self,
+        graph: Graph,
+        summary_path: str = DEFAULT_SUMMARY_PATH,
+        thinking: bool = False,
+        search: bool = True,
     ):
         with open(summary_path, "r", encoding="utf-8") as f:
             self.summary = f.read()
+        # Recherche plein texte dans les notices (cf. make_search_tool). Lu par
+        # get_tools et get_instructions, appelés dans BaseAgent.__init__ : à poser avant.
+        self.search = search
         super().__init__(graph)
         # Exploration : sans output_type (cf. docstring du module : un response_format
         # interdirait tout appel d'outil côté backend). Au moins un appel d'outil est
@@ -93,7 +105,27 @@ class SummaryAgenticClassifier(BaseAgent):
     def get_output_type(self):
         return MatchVerificationInput
 
+    def get_tools(self):
+        tools = self.graph.get_tools()
+        return tools + self.graph.get_search_tools() if self.search else tools
+
     def get_instructions(self) -> str:
+        tool_names = "get_code_information, get_children, get_descendants, get_siblings, get_parent"
+        search_rule = ""
+        if self.search:
+            tool_names += ", search_notices"
+            # Le résumé ne donne que les intitulés : un mot du libellé cité dans la seule
+            # notice d'un code à l'intitulé lointain (réflexologie → 86.96Y) restait
+            # invisible, l'agent n'ouvrant que les notices des branches où l'intitulé
+            # l'avait orienté (cf. make_search_tool).
+            search_rule = """
+
+        Avant de conclure, cherchez aussi (search_notices) les deux ou trois mots les
+        plus caractéristiques de l'activité — métier, technique, objet travaillé —
+        sous forme de racines courtes, en un seul appel. Si un code terminal cite
+        l'activité dans ce qu'il comprend, ou si une notice l'exclut en renvoyant vers
+        un autre code, lisez la notice de ce code avant de trancher : une mention
+        explicite dans une notice l'emporte sur la proximité d'un intitulé du résumé."""
         return f"""
         Vous êtes un expert en classification {NOMENCLATURE.summary_name}.
 
@@ -104,12 +136,12 @@ class SummaryAgenticClassifier(BaseAgent):
         Ce résumé ne donne que le code et le nom de chaque position : il ne contient pas
         la notice officielle complète (description, inclusions, exclusions, règle
         d'affectation). À vous de décider, avec les outils à votre disposition
-        (get_code_information, get_children, get_descendants, get_siblings, get_parent),
+        ({tool_names}),
         quels codes approfondir pour confirmer ou affiner la position la plus spécifique
-        possible. Vous êtes libre d'explorer comme vous le souhaitez, avec une seule
+        possible. Vous êtes libre d'explorer comme vous le souhaitez, avec une
         exigence : avant de conclure, consultez la notice (get_code_information) du code
         terminal que vous comptez retenir, et vérifiez que l'activité n'en est pas exclue
-        — un nom de poste proche dans le résumé ne suffit pas à trancher.
+        — un nom de poste proche dans le résumé ne suffit pas à trancher.{search_rule}
 
 {NOMENCLATURE.reading_rules}
 
