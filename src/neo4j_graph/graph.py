@@ -164,7 +164,7 @@ def make_search_tool(graph):
     """
 
     def search_notices(terms: List[str]) -> Dict[str, Any]:
-        return {term: graph.search_notices(term) for term in terms}
+        return graph.search_notices(terms)
 
     search_notices.__doc__ = f"""
         Cherche des mots dans les notices de tous les codes terminaux {NOMENCLATURE.summary_name}
@@ -176,10 +176,12 @@ def make_search_tool(graph):
             terms: Mots ou racines à chercher (3 caractères au moins chacun).
 
         Returns:
-            Pour chaque terme, les codes terminaux dont la notice le cite (au plus 12) : code,
-            nom, section où il apparaît ("intitulé", "comprend" ou "ne comprend pas") et
-            l'extrait de notice autour du mot. Une citation en « ne comprend pas » renvoie
-            le plus souvent vers le bon code, indiqué dans l'extrait.
+            Les codes terminaux qui citent ces termes (au plus 12), classés par pertinence :
+            d'abord ceux qui citent plusieurs termes, et les termes rares plutôt que les
+            mots courants. Pour chacun : code, nom, score, et ses citations (terme, section
+            "intitulé", "comprend" ou "ne comprend pas", extrait de notice autour du mot).
+            Une citation en « ne comprend pas » renvoie vers un autre code, indiqué dans
+            l'extrait. Un code trouvé est un candidat à comparer, pas une réponse.
         """
     return [function_tool(search_notices)]
 
@@ -339,39 +341,79 @@ class Graph:
             out.append({"’": "'", "œ": "o"}.get(base, base))
         return "".join(out)
 
-    def search_notices(self, term: str, limit: int = 12) -> List[Dict[str, str]]:
-        """Codes terminaux dont la notice cite `term` (sans accents ni casse), avec la
-        section où il apparaît et l'extrait autour. Intitulé et « comprend » avant
-        « ne comprend pas » ; une seule ligne par code, sur sa section la plus forte."""
-        needle = self._fold((term or "").strip())
-        if len(needle) < 3:
-            return [{"error": "terme trop court (3 caractères au moins)"}]
-        hits = []
+    # Poids d'une citation selon la section : l'intitulé décrit le code, « comprend »
+    # le délimite, « ne comprend pas » renvoie ailleurs (l'extrait dit où).
+    _SECTION_WEIGHT = {"intitulé": 3.0, "comprend": 2.0, "ne comprend pas": 0.5}
+
+    def _find_term(self, needle: str) -> Dict[str, Tuple[float, Dict[str, str]]]:
+        """{code: (poids, citation)} des codes terminaux dont la notice cite `needle`
+        (déjà replié), sur la section la plus forte. Un mot cité en début de mot pèse
+        plus qu'une sous-chaîne (« pension » dans « suspension »)."""
+        found = {}
         for node in map(_unfreeze_dict, self._final_notices()):
-            for rank, (key, label) in enumerate(self._SEARCH_SECTIONS):
+            for key, label in self._SEARCH_SECTIONS:
                 text = node.get(key) or ""
                 pos = self._fold(text).find(needle)
                 if pos < 0:
                     continue
+                word_start = pos == 0 or not text[pos - 1].isalnum()
+                weight = self._SECTION_WEIGHT[label] * (1.0 if word_start else 0.6)
                 start, end = max(0, pos - 90), min(len(text), pos + len(needle) + 90)
                 extract = " ".join(text[start:end].split())
-                hits.append(
-                    (
-                        rank,
-                        node["CODE"],
-                        {
-                            "code": node["CODE"],
-                            "name": node.get("NAME"),
-                            "section": label,
-                            "extract": ("…" if start else "")
-                            + extract
-                            + ("…" if end < len(text) else ""),
-                        },
-                    )
+                found[node["CODE"]] = (
+                    weight,
+                    {
+                        "name": node.get("NAME"),
+                        "section": label,
+                        "extract": ("…" if start else "")
+                        + extract
+                        + ("…" if end < len(text) else ""),
+                    },
                 )
                 break
-        hits.sort(key=lambda h: (h[0], h[1]))
-        return [h[2] for h in hits[:limit]] or [{"info": f"aucune notice ne cite « {term} »"}]
+        return found
+
+    def search_notices(self, terms: List[str], limit: int = 12) -> Dict[str, Any]:
+        """Codes terminaux dont la notice cite les termes, classés par pertinence.
+
+        Score d'un code : somme, sur les termes qu'il cite, du poids de la citation
+        (section, début de mot) multiplié par la rareté du terme (idf) — un terme cité
+        par 2 notices départage, un terme cité par 80 (« nettoyage », « vente ») presque
+        pas. Un code qui cite plusieurs termes passe donc devant un code qui n'en cite
+        qu'un. Le classement précédent (section puis ordre des codes) faisait remonter
+        81.10Y devant 81.21Y sur « nettoyage », et les fonds de pension devant 01.62Y
+        sur « pension »."""
+        n_codes = len(self._final_notices())
+        scores: Dict[str, float] = {}
+        matches: Dict[str, List[Dict[str, str]]] = {}
+        names: Dict[str, str] = {}
+        too_short, no_hit = [], []
+        for term in dict.fromkeys(t.strip() for t in terms or [] if t and t.strip()):
+            needle = self._fold(term)
+            if len(needle) < 3:
+                too_short.append(term)
+                continue
+            found = self._find_term(needle)
+            if not found:
+                no_hit.append(term)
+                continue
+            idf = math.log((n_codes + 1) / (len(found) + 0.5))
+            for code, (weight, citation) in found.items():
+                scores[code] = scores.get(code, 0.0) + weight * idf
+                names[code] = citation.pop("name")
+                matches.setdefault(code, []).append({"terme": term, **citation})
+        ranked = sorted(scores, key=lambda c: (-scores[c], c))[:limit]
+        out: Dict[str, Any] = {
+            "codes": [
+                {"code": c, "name": names[c], "score": round(scores[c], 1), "citations": matches[c]}
+                for c in ranked
+            ]
+        }
+        if no_hit:
+            out["sans_resultat"] = no_hit
+        if too_short:
+            out["trop_courts"] = too_short
+        return out
 
     def get_children(self, code: str) -> List[Dict[str, Any]]:
         """Retourne les enfants directs d'un code (niveau N+1)."""

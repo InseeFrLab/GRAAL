@@ -118,14 +118,24 @@ class SummaryAgenticClassifier(BaseAgent):
             # notice d'un code à l'intitulé lointain (réflexologie → 86.96Y) restait
             # invisible, l'agent n'ouvrant que les notices des branches où l'intitulé
             # l'avait orienté (cf. make_search_tool).
+            # Comparer, pas remplacer : sur le golden set, la première consigne (« lisez
+            # la notice d'un code qui cite l'activité ») corrigeait autant d'erreurs
+            # qu'elle en créait — un mot courant (« nettoyage ») cité par une notice
+            # voisine (81.10Y) suffisait à quitter un premier choix juste (81.21Y).
             search_rule = """
 
-        Avant de conclure, cherchez aussi (search_notices) les deux ou trois mots les
-        plus caractéristiques de l'activité — métier, technique, objet travaillé —
-        sous forme de racines courtes, en un seul appel. Si un code terminal cite
-        l'activité dans ce qu'il comprend, ou si une notice l'exclut en renvoyant vers
-        un autre code, lisez la notice de ce code avant de trancher : une mention
-        explicite dans une notice l'emporte sur la proximité d'un intitulé du résumé."""
+        Avant de conclure, ayez d'abord un premier choix, puis cherchez (search_notices)
+        les deux ou trois mots les plus caractéristiques de l'activité — métier,
+        technique, objet travaillé — sous forme de racines courtes, en un seul appel.
+        Un code trouvé par la recherche est un candidat à comparer, pas une réponse :
+        - si aucun autre code ne cite l'activité elle-même (les résultats ne
+          partagent qu'un mot courant comme « vente », « nettoyage », « domicile »),
+          gardez votre premier choix ;
+        - si un autre code cite l'activité elle-même (le métier, la technique) dans ce
+          qu'il comprend, ou si une notice l'exclut en renvoyant vers un autre code,
+          lisez sa notice et comparez-la à celle de votre premier choix : retenez celle
+          qui décrit le plus précisément l'activité prise comme un tout, et dites dans
+          votre justification pourquoi vous gardez ou changez de code."""
         return f"""
         Vous êtes un expert en classification {NOMENCLATURE.summary_name}.
 
