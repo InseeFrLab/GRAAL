@@ -249,3 +249,4 @@ template_files/
 data/eval/naf2008/
 data/eval/match_verifier_eval_naf2008/
 data/eval/conventions_naf2008/
+data/eval/verifier_variants_naf2008/

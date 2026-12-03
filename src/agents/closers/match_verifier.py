@@ -41,12 +41,16 @@ heures.
 
 import logging
 import math
+import os
 import re
+from contextvars import ContextVar
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from agents import FunctionTool, OpenAIChatCompletionsModel, Runner, StopAtTools
 from agents.model_settings import ModelSettings
-from src.agents.base_agent import BaseAgent
+from src.agents.base_agent import BaseAgent, client, count_tool_calls
 from src.neo4j_graph.build_nace_summary import build_summary_text
 from src.neo4j_graph.graph import Graph
 from src.nomenclature import NOMENCLATURE
@@ -99,6 +103,50 @@ INCOMPATIBLE_BELOW = 40
 # La clé voisine `"is_match_score"` ne peut pas être confondue avec elle — le guillemet
 # fermant fait partie du motif.
 _IS_MATCH_KEY = re.compile(r'"is_match"\s*:\s*$')
+
+# Comment le modèle rend son verdict (cf. MatchVerifier, paramètre `mode`).
+#
+# - `json` : sortie structurée (`output_type`), le réglage historique. Le SDK envoie
+#   alors un `response_format` JSON strict à *chaque* tour, et vLLM contraint toute la
+#   réponse à ce schéma : le modèle ne peut pas émettre d'appel d'outil, `get_notices`
+#   est déclaré mais inatteignable (vérifié sur l'endpoint : 0 appel sur 4 avec
+#   `response_format`, 4 sur 4 sans, sur un prompt qui exige l'outil).
+# - `tool_verdict` : le verdict est lui-même un outil (`soumettre_verdict`, dont les
+#   paramètres sont MatchAssessment) et `tool_choice="required"` : chaque réponse est
+#   un appel d'outil, au format garanti par le décodage guidé, et le modèle choisit
+#   entre lire des notices et conclure.
+# - `second_pass` : `json`, puis, si le verdict est serré (écart de scores sous
+#   ALTERNATIVE_WINS_MARGIN), un second appel `json` avec la notice de l'alternative
+#   dans le prompt. La lecture de notice est décidée par une règle, plus par le modèle.
+VerifierMode = Literal["json", "tool_verdict", "second_pass"]
+VERIFIER_MODES: tuple[str, ...] = ("json", "tool_verdict", "second_pass")
+
+VERDICT_TOOL_NAME = "soumettre_verdict"
+
+# Logprobs de chaque réponse du modèle pendant un appel `tool_verdict`. Le SDK ne les
+# garde que sur un message texte (OpenAIChatCompletionsModel._attach_logprobs_to_output),
+# et la réponse finale est ici un appel d'outil : sans cette capture, `p_match`
+# serait perdue. Une ContextVar plutôt qu'un attribut, parce que les lignes tournent
+# concurremment sur le même agent.
+_CAPTURED_LOGPROBS: ContextVar[list | None] = ContextVar("captured_logprobs", default=None)
+
+
+class _LogprobCapturingModel(OpenAIChatCompletionsModel):
+    """Le modèle Chat Completions du SDK, qui garde en plus les logprobs bruts.
+
+    S'appuie sur `_fetch_response`, une méthode privée du SDK (openai-agents 0.22) :
+    à revérifier à chaque montée de version, le test de `p_match` en mode
+    `tool_verdict` (tests/test_match_verifier_modes.py) échoue si elle change.
+    """
+
+    async def _fetch_response(self, *args, **kwargs):
+        response = await super()._fetch_response(*args, **kwargs)
+        sink = _CAPTURED_LOGPROBS.get()
+        if sink is not None and not kwargs.get("stream"):
+            choice = response.choices[0] if response.choices else None
+            if choice is not None and choice.logprobs is not None:
+                sink.append(choice.logprobs.content)
+        return response
 
 
 class MatchAssessment(BaseModel):
@@ -182,6 +230,11 @@ class MatchVerificationResult(MatchAssessment):
     )
     tool_call_count: int | None = None
     attempt_count: int | None = None
+    second_pass: bool | None = Field(
+        default=None,
+        description="Mode `second_pass` : le verdict vient-il du second appel (notice de "
+        "l'alternative lue) ? None dans les autres modes.",
+    )
 
     def __str__(self):
         return self.model_dump_json()
@@ -245,7 +298,14 @@ def p_match_from_logprobs(result) -> float | None:
     bloc <think>, où un booléen peut très bien apparaître au milieu d'un brouillon de
     JSON.
     """
-    logprobs = _output_logprobs(result)
+    return p_match_from_token_logprobs(_output_logprobs(result))
+
+
+def p_match_from_token_logprobs(logprobs) -> float | None:
+    """P(is_match = true) lue dans une séquence de logprobs de tokens (cf.
+    p_match_from_logprobs). Prend aussi bien les logprobs du SDK que ceux, bruts, de
+    l'API Chat Completions (mêmes attributs `token`, `logprob`, `top_logprobs`) : en
+    mode `tool_verdict`, le booléen est dans les arguments de l'appel d'outil."""
     if not logprobs:
         return None
 
@@ -274,10 +334,17 @@ def p_match_from_logprobs(result) -> float | None:
 
 class MatchVerifier(BaseAgent):
     def __init__(
-        self, graph: Graph, enable_thinking: bool = True, summary_max_level: int | None = None
+        self,
+        graph: Graph,
+        enable_thinking: bool = True,
+        summary_max_level: int | None = None,
+        mode: VerifierMode = "json",
     ):
+        if mode not in VERIFIER_MODES:
+            raise ValueError(f"mode inconnu : {mode!r} (attendu : {', '.join(VERIFIER_MODES)})")
         # Lus par get_model_settings/get_instructions, que super().__init__ appelle.
         self.enable_thinking = enable_thinking
+        self.mode = mode
         # Le résumé est lu dans Neo4j à la construction, pas dans le fichier texte de
         # build_nace_summary.py comme SummaryAgenticClassifier : le vérificateur a de
         # toute façon besoin de la base (c'est elle qui lui donne les notices), et un
@@ -286,6 +353,20 @@ class MatchVerifier(BaseAgent):
         level = SUMMARY_MAX_LEVEL if summary_max_level is None else summary_max_level
         self.summary = build_summary_text(graph.get_summary_tree(level), level)
         super().__init__(graph)
+        if mode == "tool_verdict":
+            # Même agent, sans sortie structurée : le verdict passe par un outil, et
+            # l'appel de cet outil termine la boucle (StopAtTools). `reset_tool_choice`
+            # à False, sinon le SDK repasse en `auto` après la lecture des notices et le
+            # modèle pourrait conclure en texte libre.
+            self.agent = self.agent.clone(
+                output_type=None,
+                tools=[*self.tools, _verdict_tool()],
+                model=_LogprobCapturingModel(
+                    model=os.environ["GENERATION_MODEL"], openai_client=client
+                ),
+                tool_use_behavior=StopAtTools(stop_at_tool_names=[VERDICT_TOOL_NAME]),
+                reset_tool_choice=False,
+            )
 
     def get_agent_name(self) -> str:
         return "MatchVerifier Agent"
@@ -302,14 +383,13 @@ class MatchVerifier(BaseAgent):
         un tour de dialogue de plus, c'est un bloc <think> de plus, donc le temps de la
         ligne doublé (cf. Graph.get_notice_tools et get_max_turns).
 
-        À noter, et à surveiller : sur 34 lignes de mise au point, le modèle ne l'a
-        appelé **aucune fois**, y compris sur des cas serrés où les instructions le lui
-        demandent explicitement. Il se juge suffisamment informé par le résumé et par la
-        notice du code jugé. L'outil reste en place — il coûte un schéma, pas un appel,
-        et c'est le seul recours du modèle quand une exclusion déciderait — mais tant
-        que `tool_call_count` reste à zéro dans les runs, c'est le résumé et la notice
-        du prompt qui font tout le travail, et il ne faut pas créditer l'outil de la
-        qualité des alternatives.
+        À noter : en mode `json` (le réglage historique), l'outil est déclaré mais
+        **inatteignable**. Le `response_format` que le SDK envoie avec la sortie
+        structurée contraint toute la réponse au schéma JSON, et le modèle ne peut pas
+        émettre d'appel d'outil (cf. VerifierMode). Les zéro appels observés sur les
+        lignes de mise au point ne disaient donc rien de son jugement. En mode
+        `tool_verdict`, le verdict passe lui-même par un outil et `get_notices`
+        redevient utilisable.
         """
         return self.graph.get_notice_tools()
 
@@ -329,8 +409,13 @@ class MatchVerifier(BaseAgent):
         fait échouer la ligne (MaxTurnsExceeded) plutôt que de la faire traîner — un
         échec bruyant et rejoué une fois par l'éval, ce qui est le bon compromis tant
         que le cas reste rare.
+
+        En mode `tool_verdict`, le verdict est lui-même un appel d'outil, donc un tour :
+        lecture des notices puis verdict en font deux, et le troisième laisse au modèle
+        une seconde lecture plutôt que de faire échouer la ligne. C'est à mesurer
+        (`tool_call_count`) : s'il s'en sert souvent, la ligne coûte trois blocs <think>.
         """
-        return 2
+        return 3 if self.mode == "tool_verdict" else 2
 
     def get_model_settings(self) -> ModelSettings:
         """Logprobs demandés, raisonnement activé, longueur plafonnée.
@@ -359,6 +444,12 @@ class MatchVerifier(BaseAgent):
         }
         if not self.enable_thinking:
             settings["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+        if self.mode == "tool_verdict":
+            # Toute réponse est un appel d'outil, un seul à la fois : lire des notices
+            # *puis* conclure, pas les deux dans la même réponse (un verdict écrit à
+            # côté de la demande de notices ne les aurait pas lues).
+            settings["tool_choice"] = "required"
+            settings["parallel_tool_calls"] = False
         return ModelSettings(**settings)
 
     def get_instructions(self) -> str:
@@ -404,7 +495,15 @@ class MatchVerifier(BaseAgent):
         réflexion au maximum, le temps de repérer les candidats, d'en lire les notices
         s'il le faut, et de comparer. Tu es appelé sur des centaines de milliers de
         libellés.
+        """ + (
+            f"""
+        Tu ne réponds que par des appels d'outil : `get_notices` pour lire des notices,
+        puis `{VERDICT_TOOL_NAME}` pour rendre ton verdict. Ce dernier appel est ta
+        réponse finale.
         """
+            if self.mode == "tool_verdict"
+            else ""
+        )
 
     def get_output_type(self):
         return MatchAssessment
@@ -414,7 +513,11 @@ class MatchVerifier(BaseAgent):
             **model_output.model_dump(), p_match=p_match_from_logprobs(result)
         )
 
-    def build_prompt(self, match_verification_input: MatchVerificationInput) -> str:
+    def build_prompt(
+        self,
+        match_verification_input: MatchVerificationInput,
+        extra_notices: dict[str, str] | None = None,
+    ) -> str:
         """Construire le prompt pour l'agent de vérification de correspondance.
 
         Ne dit jamais d'où vient le code. Le même prompt sert à juger un label de
@@ -428,6 +531,11 @@ class MatchVerifier(BaseAgent):
         Ne contient que ce qui change d'une ligne à l'autre : les règles, la
         nomenclature et le format de réponse sont dans les instructions, où ils
         restent en cache (cf. get_instructions).
+
+        `extra_notices` ({code: notice}) ajoute la notice d'autres codes après celle du
+        code jugé : c'est le second appel du mode `second_pass`, avec la notice de
+        l'alternative trouvée au premier. Sans elle, le prompt est celui du mode `json`
+        au caractère près.
         """
         # La notice entière, exclusions comprises : c'est exactement là que se tranchent
         # les cas limites (« vente à domicile » n'est pas 47.91Z parce que la notice de
@@ -442,12 +550,22 @@ class MatchVerifier(BaseAgent):
                 "ta connaissance de la nomenclature."
             )
 
+        for other_code, other_notice in (extra_notices or {}).items():
+            code_definition_line += f"\n\n        Notice officielle d'un code concurrent, {other_code} :\n{other_notice}"
+
         explanation_line = ""
         if match_verification_input.proposed_explanation:
             explanation_line = (
                 "\nExplication avancée pour ce code : "
                 f"{match_verification_input.proposed_explanation}\n"
             )
+
+        answer_line = (
+            f"Rends ton verdict avec `{VERDICT_TOOL_NAME}`, en remplissant ses champs "
+            "dans cet ordre :"
+            if self.mode == "tool_verdict"
+            else "Réponds dans cet ordre :"
+        )
 
         prompt = f"""
         Audite ce couple ({NOMENCLATURE.item_lower}, code).
@@ -457,7 +575,7 @@ class MatchVerifier(BaseAgent):
         Code jugé : {match_verification_input.code}
         {code_definition_line}
         {explanation_line}
-        Réponds dans cet ordre :
+        {answer_line}
         1. `explanation` : {MAX_EXPLANATION_WORDS} mots maximum, opposant le code jugé
            et ton alternative sur un élément concret de notice.
         2. `match_score` : correspondance libellé / code jugé, en pourcentage.
@@ -469,3 +587,76 @@ class MatchVerifier(BaseAgent):
         6. `is_match_score` : netteté de ce verdict, en pourcentage.
         """
         return prompt
+
+    async def __call__(self, match_verification_input: MatchVerificationInput):
+        """Un verdict, selon le mode (cf. VerifierMode)."""
+        if self.mode == "tool_verdict":
+            return await self._call_tool_verdict(match_verification_input)
+
+        result = await super().__call__(match_verification_input)
+        if self.mode != "second_pass":
+            return result
+
+        result.second_pass = False
+        alternative = result.alternative_code
+        close = abs(result.match_score - result.alternative_score) < ALTERNATIVE_WINS_MARGIN
+        if not close or _same_code(alternative, match_verification_input.code):
+            return result
+        notice = self.graph.get_notice(alternative)
+        if not notice:
+            # Alternative hors de la base (code inventé ou mal formé) : rien à lire.
+            return result
+        second = await super().__call__(
+            match_verification_input, extra_notices={alternative: notice}
+        )
+        second.second_pass = True
+        return second
+
+    async def _call_tool_verdict(self, match_verification_input: MatchVerificationInput):
+        prompt = self.build_prompt(match_verification_input)
+        sink: list = []
+        token = _CAPTURED_LOGPROBS.set(sink)
+        try:
+            result = await Runner.run(self.agent, prompt, max_turns=self.get_max_turns())
+        finally:
+            _CAPTURED_LOGPROBS.reset(token)
+        # StopAtTools rend la sortie de l'outil de verdict, c'est-à-dire ses arguments
+        # bruts (cf. _verdict_tool) : validés ici, une erreur de schéma fait échouer la
+        # ligne, qui est alors rejouée par l'appelant.
+        assessment = MatchAssessment.model_validate_json(result.final_output)
+        return MatchVerificationResult(
+            **assessment.model_dump(),
+            # Le verdict est dans la dernière réponse du modèle.
+            p_match=p_match_from_token_logprobs(sink[-1]) if sink else None,
+            # Appels de lecture seulement : l'appel de verdict est la réponse.
+            tool_call_count=count_tool_calls(result) - 1,
+        )
+
+
+def _same_code(a: str | None, b: str | None) -> bool:
+    norm = lambda c: (c or "").replace(".", "").strip().upper()  # noqa: E731
+    return norm(a) == norm(b)
+
+
+def _verdict_tool() -> FunctionTool:
+    """L'outil par lequel le modèle rend son verdict en mode `tool_verdict`.
+
+    Ses paramètres sont exactement MatchAssessment : avec `tool_choice="required"`,
+    le décodage guidé de vLLM garantit des arguments conformes, ce que faisait le
+    `response_format` du mode `json`, sans fermer la porte aux autres outils. Il ne
+    fait rien : il rend ses arguments tels quels, que StopAtTools remonte comme sortie
+    finale. `strict_json_schema=False` parce que le schéma Pydantic (bornes, champs
+    décrits) n'est pas au format strict d'OpenAI ; la validation se fait au retour.
+    """
+
+    async def submit(_ctx, arguments: str) -> str:
+        return arguments
+
+    return FunctionTool(
+        name=VERDICT_TOOL_NAME,
+        description="Rend ton verdict final sur le couple audité. Appelle-le une seule "
+        "fois, quand tu as conclu : c'est ta réponse.",
+        params_json_schema=MatchAssessment.model_json_schema(),
+        on_invoke_tool=submit,
+        strict_json_schema=False,
+    )
