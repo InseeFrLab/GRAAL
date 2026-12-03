@@ -298,9 +298,13 @@ async def run_variants(
             else:
                 groups[(variant, key)] = [(variant, row)]
 
-    jobs = list(groups.values())
-    # Entrelacées : chaque variante voit la même charge de l'endpoint en moyenne.
-    random.Random(seed).shuffle(jobs)
+    # Paires dans un ordre aléatoire, toutes les variantes d'une paire à la suite : elles
+    # tournent ensemble (même charge de l'endpoint), et un run interrompu laisse des
+    # paires jugées par toutes les variantes, comparables entre elles.
+    rank = list(range(len(rows)))
+    random.Random(seed).shuffle(rank)
+    order = {_row_key(row): r for row, r in zip(rows, rank)}
+    jobs = sorted(groups.values(), key=lambda m: order[_row_key(m[0][1])])
     total = len(jobs)
     logger.info(
         f"{total} appels à faire ({len(rows)} paires × {len(verifiers)} variantes ; "

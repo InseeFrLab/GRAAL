@@ -381,8 +381,22 @@ def summarize(df: pl.DataFrame, variants: list[str], sample: pl.DataFrame) -> di
         "variants": {},
         "changes": {},
     }
+    # Run partiel (arrêté, appels abandonnés) : les métriques par variante portent sur
+    # les tâches jugées par toutes, pour rester comparables d'une ligne à l'autre.
+    present = [v for v in variants if (df["variant"] == v).any()]
+    judged = df.filter(pl.col("verdict").is_not_null())
+    common = (
+        judged.group_by(KEY)
+        .agg(pl.col("variant").n_unique().alias("n_variants"))
+        .filter(pl.col("n_variants") == len(present))
+        .select(KEY)
+    )
+    df_common = df.join(common, on=KEY, how="semi")
+    summary["sample"]["n_common_tasks"] = (
+        int(df_common.filter(pl.col("variant") == present[0]).height) if present else 0
+    )
     for variant in variants:
-        part = df.filter(pl.col("variant") == variant)
+        part = df_common.filter(pl.col("variant") == variant)
         if len(part):
             summary["variants"][variant] = variant_metrics(part)
             summary["variants"][variant]["by_mode_calcul"] = {
@@ -420,6 +434,9 @@ def render_report(summary: dict) -> str:
         f"{_pct(s['conventions_holdout_rate'])}. Mode de calcul du code jugé : "
         + ", ".join(f"{k} {v}" for k, v in s["by_mode_calcul"].items())
         + ".",
+        "",
+        f"Tâches jugées par toutes les variantes (base des tableaux ci-dessous, hors "
+        f"comparaison à `json`) : {s.get('n_common_tasks', '—')} sur {s['n']}.",
         "",
         "## Vue d'ensemble (pondérée)",
         "",
@@ -539,6 +556,11 @@ def main() -> None:
     run_p.add_argument("--fiches", default=DEFAULT_FICHES)
     run_p.add_argument("--concurrency", type=int, default=8)
     run_p.add_argument("--resume", action="store_true")
+    run_p.add_argument(
+        "--run-dir",
+        help="dossier du run (par défaut <output>/<commit>/<modèle>) : reprendre un run "
+        "commencé à un autre commit",
+    )
     run_p.add_argument("--allow-dirty", action="store_true")
     rep_p = sub.add_parser("report")
     rep_p.add_argument("--run-dir", required=True)
@@ -562,7 +584,7 @@ def main() -> None:
         ],
         allow_dirty=args.allow_dirty,
     )
-    run_dir = os.path.join(args.output, run_subpath(allow_dirty=args.allow_dirty))
+    run_dir = args.run_dir or os.path.join(args.output, run_subpath(allow_dirty=args.allow_dirty))
     os.makedirs(run_dir, exist_ok=True)
     graph = Graph(neo4j_config)
     sample_path = os.path.join(run_dir, SAMPLE_FILENAME)
