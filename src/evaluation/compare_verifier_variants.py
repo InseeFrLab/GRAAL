@@ -674,7 +674,7 @@ def render_report(summary: dict, sample: pl.DataFrame, run_dir: str) -> str:
         .sort("stratum")
     )
     lines = [
-        "# MatchVerifier : rendu en JSON, verdict par outil, second passage (NAF 2008)",
+        "# MatchVerifier : comparaison de variantes (modes de rendu, fiches de consignes), NAF 2008",
         "",
         f"Run : `{run_dir}`. Paires mises de côté (`conventions_naf2008.is_holdout`), "
         "tirage stratifié sur le run de référence. Vérité exacte (même sous-classe). "
