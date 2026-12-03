@@ -39,12 +39,13 @@ milliers de lignes de production et qu'une seconde de plus par ligne s'y compte 
 heures.
 """
 
+import asyncio
 import logging
 import math
 import os
 import re
 from contextvars import ContextVar
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field
 
@@ -54,6 +55,9 @@ from src.agents.base_agent import BaseAgent, client, count_tool_calls
 from src.neo4j_graph.build_nace_summary import build_summary_text
 from src.neo4j_graph.graph import Graph
 from src.nomenclature import NOMENCLATURE
+
+if TYPE_CHECKING:
+    from src.guidelines.index import GuidelineContext, GuidelineProvider
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +126,29 @@ VerifierMode = Literal["json", "tool_verdict", "second_pass"]
 VERIFIER_MODES: tuple[str, ...] = ("json", "tool_verdict", "second_pass")
 
 VERDICT_TOOL_NAME = "soumettre_verdict"
+
+# Comment présenter les consignes SIRENE retrouvées pour un libellé (cf.
+# src.guidelines). Le modèle doit savoir quel poids leur donner, sans quoi il en
+# décide seul : `authoritative` dit qu'elles priment sur la notice pour départager des
+# codes voisins (c'est leur rôle : conventions et codes par défaut que la notice ne
+# tranche pas) ; `neutral` les donne pour information. Les deux rappellent qu'elles
+# sont retrouvées automatiquement et peuvent être hors sujet.
+GUIDELINE_FRAMINGS = {
+    "authoritative": (
+        "Consignes de gestion SIRENE retrouvées automatiquement pour ce libellé. Elles "
+        "peuvent ne pas le concerner : ne t'en sers que si elles traitent de cette "
+        "activité. Quand elles la traitent, elles font foi sur la notice pour choisir "
+        "entre des codes voisins (conventions de codage, code par défaut, cas particuliers)."
+    ),
+    "neutral": (
+        "Pour information, extrait des consignes de gestion SIRENE retrouvé "
+        "automatiquement pour ce libellé. Il peut ne pas concerner cette activité."
+    ),
+}
+# Bonus de classement minimal pour chercher la fiche de l'alternative (second appel du
+# mode `second_pass`) : la recherche reste guidée par le libellé, le bonus fait remonter
+# une fiche qui parle du code concurrent plutôt que la même fiche une seconde fois.
+ALTERNATIVE_GUIDELINE_BONUS = 0.05
 
 # Logprobs de chaque réponse du modèle pendant un appel `tool_verdict`. Le SDK ne les
 # garde que sur un message texte (OpenAIChatCompletionsModel._attach_logprobs_to_output),
@@ -235,6 +262,15 @@ class MatchVerificationResult(MatchAssessment):
         description="Mode `second_pass` : le verdict vient-il du second appel (notice de "
         "l'alternative lue) ? None dans les autres modes.",
     )
+    guideline_fiches: list[str] | None = Field(
+        default=None,
+        description="Fiches de consignes montrées au modèle (identifiants), pour le code "
+        "jugé puis, en second passage, pour l'alternative. None sans fiches.",
+    )
+    guideline_score: float | None = Field(
+        default=None,
+        description="Similarité (brute) entre le libellé et la première fiche montrée.",
+    )
 
     def __str__(self):
         return self.model_dump_json()
@@ -339,12 +375,16 @@ class MatchVerifier(BaseAgent):
         enable_thinking: bool = True,
         summary_max_level: int | None = None,
         mode: VerifierMode = "json",
+        guidelines: "GuidelineProvider | None" = None,
     ):
         if mode not in VERIFIER_MODES:
             raise ValueError(f"mode inconnu : {mode!r} (attendu : {', '.join(VERIFIER_MODES)})")
         # Lus par get_model_settings/get_instructions, que super().__init__ appelle.
         self.enable_thinking = enable_thinking
         self.mode = mode
+        # Consignes SIRENE à montrer avec la notice (cf. src.guidelines.index) ; sans
+        # elles, le prompt est inchangé au caractère près.
+        self.guidelines = guidelines
         # Le résumé est lu dans Neo4j à la construction, pas dans le fichier texte de
         # build_nace_summary.py comme SummaryAgenticClassifier : le vérificateur a de
         # toute façon besoin de la base (c'est elle qui lui donne les notices), et un
@@ -517,6 +557,8 @@ class MatchVerifier(BaseAgent):
         self,
         match_verification_input: MatchVerificationInput,
         extra_notices: dict[str, str] | None = None,
+        guideline: "GuidelineContext | None" = None,
+        alternative_guideline: "GuidelineContext | None" = None,
     ) -> str:
         """Construire le prompt pour l'agent de vérification de correspondance.
 
@@ -536,6 +578,11 @@ class MatchVerifier(BaseAgent):
         code jugé : c'est le second appel du mode `second_pass`, avec la notice de
         l'alternative trouvée au premier. Sans elle, le prompt est celui du mode `json`
         au caractère près.
+
+        `guideline` ajoute, après les notices, les consignes SIRENE retrouvées pour le
+        libellé (cf. GUIDELINE_FRAMINGS) ; `alternative_guideline`, celles retrouvées
+        pour le code concurrent, au second appel du mode `second_pass`. Sans elles, le
+        prompt est inchangé.
         """
         # La notice entière, exclusions comprises : c'est exactement là que se tranchent
         # les cas limites (« vente à domicile » n'est pas 47.91Z parce que la notice de
@@ -552,6 +599,16 @@ class MatchVerifier(BaseAgent):
 
         for other_code, other_notice in (extra_notices or {}).items():
             code_definition_line += f"\n\n        Notice officielle d'un code concurrent, {other_code} :\n{other_notice}"
+
+        if guideline is not None:
+            code_definition_line += (
+                f"\n\n        {GUIDELINE_FRAMINGS[guideline.framing]}\n{guideline.text}"
+            )
+        if alternative_guideline is not None:
+            code_definition_line += (
+                "\n\n        Consignes de gestion SIRENE retrouvées pour le code concurrent "
+                f"(mêmes réserves) :\n{alternative_guideline.text}"
+            )
 
         explanation_line = ""
         if match_verification_input.proposed_explanation:
@@ -589,11 +646,18 @@ class MatchVerifier(BaseAgent):
         return prompt
 
     async def __call__(self, match_verification_input: MatchVerificationInput):
-        """Un verdict, selon le mode (cf. VerifierMode)."""
+        """Un verdict, selon le mode (cf. VerifierMode), avec les consignes SIRENE du
+        libellé si un fournisseur est configuré."""
+        guideline = await self._guideline(
+            match_verification_input.activity, match_verification_input.code
+        )
         if self.mode == "tool_verdict":
-            return await self._call_tool_verdict(match_verification_input)
+            result = await self._call_tool_verdict(match_verification_input, guideline)
+            return self._with_guidelines(result, guideline)
 
-        result = await super().__call__(match_verification_input)
+        result = self._with_guidelines(
+            await super().__call__(match_verification_input, guideline=guideline), guideline
+        )
         if self.mode != "second_pass":
             return result
 
@@ -606,14 +670,50 @@ class MatchVerifier(BaseAgent):
         if not notice:
             # Alternative hors de la base (code inventé ou mal formé) : rien à lire.
             return result
+        alternative_guideline = await self._guideline(
+            match_verification_input.activity,
+            alternative,
+            exclude=set(guideline.fiche_ids) if guideline else set(),
+            for_alternative=True,
+        )
         second = await super().__call__(
-            match_verification_input, extra_notices={alternative: notice}
+            match_verification_input,
+            extra_notices={alternative: notice},
+            guideline=guideline,
+            alternative_guideline=alternative_guideline,
         )
         second.second_pass = True
-        return second
+        return self._with_guidelines(second, guideline, alternative_guideline)
 
-    async def _call_tool_verdict(self, match_verification_input: MatchVerificationInput):
-        prompt = self.build_prompt(match_verification_input)
+    async def _guideline(
+        self,
+        activity: str,
+        code: str,
+        exclude: set[str] = frozenset(),
+        for_alternative: bool = False,
+    ) -> "GuidelineContext | None":
+        if self.guidelines is None:
+            return None
+        provider = self.guidelines
+        if for_alternative and provider.config.rerank_bonus < ALTERNATIVE_GUIDELINE_BONUS:
+            provider = provider.with_config(rerank_bonus=ALTERNATIVE_GUIDELINE_BONUS)
+        # L'embedding du libellé peut demander un appel réseau : hors de la boucle.
+        return await asyncio.to_thread(provider.lookup, activity, code, exclude)
+
+    @staticmethod
+    def _with_guidelines(result, *contexts):
+        shown = [c for c in contexts if c is not None]
+        if shown:
+            result.guideline_fiches = [f for c in shown for f in c.fiche_ids]
+            result.guideline_score = shown[0].score
+        return result
+
+    async def _call_tool_verdict(
+        self,
+        match_verification_input: MatchVerificationInput,
+        guideline: "GuidelineContext | None" = None,
+    ):
+        prompt = self.build_prompt(match_verification_input, guideline=guideline)
         sink: list = []
         token = _CAPTURED_LOGPROBS.set(sink)
         try:

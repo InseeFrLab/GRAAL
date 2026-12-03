@@ -29,23 +29,48 @@ Les trois variantes tournent entrelacées, sous un même plafond de concurrence,
 que les temps mesurés le soient sous la même charge de l'endpoint. Chaque ligne est
 journalisée au fil de l'eau (un checkpoint par variante, repris avec --resume).
 
+Variantes avec fiches de consignes (cf. src.guidelines, VARIANTS) : chacune change un
+seul réglage par rapport à `passage_full` (index par passages, fiche montrée entière,
+une fiche, pas de bonus de code, présentation « fait foi »), pour isoler l'effet de
+l'unité de recherche, de ce qui est montré, du tri par code, du nombre de fiches et de
+la présentation ; deux autres l'associent aux modes `second_pass` (fiche de
+l'alternative en plus) et `tool_verdict`. Elles tournent au seuil de similarité
+RUN_MIN_SCORE ; le rapport rejoue des seuils plus hauts sans nouvel appel (sous le
+seuil, la paire garde le verdict `json` sans fiche).
+
+Deux économies, qui ne changent aucun résultat :
+
+- en mode `json`, deux variantes qui donnent **le même prompt** à une paire (pas de
+  fiche au-dessus du seuil, fiche courte montrée pareil en entier et en extrait...)
+  partagent un seul appel (`shared_from` dit de quelle variante vient le verdict) ;
+- `--import-run` reprend l'échantillon et les checkpoints d'un run précédent pour les
+  variantes déjà calculées (`json`, `tool_verdict`, `second_pass`), dont le prompt
+  sans fiche n'a pas changé.
+
 Les sorties contiennent des libellés, sauf report.md, agrégé : elles restent sous
-data/eval/verifier_variants_naf2008/ (ignoré par git).
+data/eval/verifier_variants_naf2008/ (ignoré par git). review.parquet rassemble, pour
+relecture, les paires dont une variante avec fiches change le verdict de `json`.
 
 Usage :
     NOMENCLATURE=naf2008 uv run -m src.evaluation.compare_verifier_variants run \
         --n-samples 300 --concurrency 8
     NOMENCLATURE=naf2008 uv run -m src.evaluation.compare_verifier_variants report \
         --run-dir data/eval/verifier_variants_naf2008/<commit>/<modèle>
+    # grille des fiches, en reprenant le run des modes :
+    NOMENCLATURE=naf2008 uv run -m src.evaluation.compare_verifier_variants run \
+        --variants fiches --import-run data/eval/verifier_variants_naf2008/<run précédent>
 """
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import random
+import shutil
 import time
+from dataclasses import dataclass, replace
 
 import polars as pl
 from langfuse import propagate_attributes
@@ -64,6 +89,13 @@ from src.evaluation.match_verifier_eval import (
 )
 from src.evaluation.metrics import is_within_branch
 from src.evaluation.row_id import row_id_for
+from src.guidelines.index import (
+    DEFAULT_FICHES,
+    GuidelineConfig,
+    GuidelineIndex,
+    GuidelineProvider,
+    cites,
+)
 from src.neo4j_graph.graph import Graph
 from src.utils.logging import configure_logging
 from src.utils.retry import call_with_retries
@@ -84,6 +116,59 @@ REFERENCE = "reference"
 _MAX_ATTEMPTS = 2
 
 KEY = ["libelle", "current_code", "expected_code"]
+REVIEW_FILENAME = "review.parquet"
+IMPORTED_FILENAME = "imported.json"
+
+# Seuil de similarité auquel tournent les variantes avec fiches ; le rapport rejoue les
+# seuils de SWEEP_THRESHOLDS au-dessus, sans nouvel appel.
+RUN_MIN_SCORE = 0.60
+SWEEP_THRESHOLDS = (0.60, 0.65, 0.70, 0.75)
+
+
+@dataclass(frozen=True)
+class VariantSpec:
+    mode: str
+    guideline: GuidelineConfig | None = None
+
+
+_PASSAGE_FULL = GuidelineConfig(unit="passage", content="full", min_score=RUN_MIN_SCORE)
+
+# Chaque variante à fiches ne change qu'un réglage de `passage_full`.
+VARIANTS: dict[str, VariantSpec] = {
+    "json": VariantSpec("json"),
+    "tool_verdict": VariantSpec("tool_verdict"),
+    "second_pass": VariantSpec("second_pass"),
+    # unité de recherche : la fiche (titre + début) au lieu des passages
+    "fiche_full": VariantSpec("json", replace(_PASSAGE_FULL, unit="fiche")),
+    "passage_full": VariantSpec("json", _PASSAGE_FULL),
+    # ce qu'on montre : le passage et son contexte au lieu de la fiche entière
+    "passage_ctx": VariantSpec("json", replace(_PASSAGE_FULL, content="passage_ctx")),
+    # tri : bonus aux passages qui citent le code jugé
+    "passage_full_rerank": VariantSpec("json", replace(_PASSAGE_FULL, rerank_bonus=0.03)),
+    # nombre : deux fiches distinctes
+    "passage_full_k2": VariantSpec("json", replace(_PASSAGE_FULL, k=2)),
+    # présentation : pour information, sans primauté sur la notice
+    "passage_full_neutral": VariantSpec("json", replace(_PASSAGE_FULL, framing="neutral")),
+    # avec les modes qui lisent d'autres notices
+    "second_pass+passage_full": VariantSpec("second_pass", _PASSAGE_FULL),
+    "tool_verdict+passage_full": VariantSpec("tool_verdict", _PASSAGE_FULL),
+}
+GROUPS = {
+    "modes": list(VERIFIER_MODES),
+    "fiches": ["json", *(name for name, spec in VARIANTS.items() if spec.guideline)],
+}
+
+
+def expand_variants(arg: str) -> list[str]:
+    """Noms de variantes ou de groupes (cf. GROUPS), séparés par des virgules."""
+    names: list[str] = []
+    for item in (v.strip() for v in arg.split(",")):
+        for name in GROUPS.get(item, [item] if item else []):
+            if name not in VARIANTS:
+                raise ValueError(f"variante inconnue : {name!r} (connues : {sorted(VARIANTS)})")
+            if name not in names:
+                names.append(name)
+    return names
 
 
 def checkpoint_path(run_dir: str, variant: str) -> str:
@@ -135,6 +220,23 @@ def build_sample(
     return pl.concat(parts)
 
 
+def prompt_hash(verifier: MatchVerifier, row: dict) -> str:
+    """Empreinte du prompt qu'un vérificateur en mode `json` enverrait pour cette
+    paire, consignes comprises : deux variantes de même empreinte font le même appel."""
+    inp = MatchVerificationInput(activity=row["libelle"], code=row["current_code"])
+    guideline = (
+        verifier.guidelines.lookup(row["libelle"], row["current_code"])
+        if verifier.guidelines is not None
+        else None
+    )
+    prompt = verifier.build_prompt(inp, guideline=guideline)
+    return hashlib.sha256(prompt.encode()).hexdigest()[:16]
+
+
+def _row_key(row: dict) -> tuple:
+    return tuple(row[k] for k in KEY)
+
+
 async def run_variants(
     sample: pl.DataFrame,
     verifiers: dict[str, MatchVerifier],
@@ -143,35 +245,73 @@ async def run_variants(
     resume: bool,
     seed: int,
 ) -> None:
-    """Fait passer chaque variante sur chaque paire, appels entrelacés."""
+    """Fait passer chaque variante sur chaque paire, appels entrelacés.
+
+    En mode `json`, les (variante, paire) de même prompt partagent un seul appel (cf.
+    prompt_hash), y compris avec un verdict déjà présent dans un checkpoint.
+    """
     rows = sample.select(KEY).to_dicts()
-    done: dict[str, set] = {}
+    done: dict[str, dict[tuple, dict]] = {}
     sinks = {}
     for variant in verifiers:
         path = checkpoint_path(run_dir, variant)
-        done[variant] = set()
+        done[variant] = {}
         if resume and os.path.exists(path):
             with open(path, encoding="utf-8") as f:
                 for line in f:
                     entry = json.loads(line)
-                    done[variant].add(tuple(entry[k] for k in KEY))
+                    done[variant][_row_key(entry)] = entry
         sinks[variant] = open(path, "a" if resume else "w", encoding="utf-8")
 
-    jobs = [
-        (variant, row)
-        for variant in verifiers
-        for row in rows
-        if tuple(row[k] for k in KEY) not in done[variant]
-    ]
+    def write(variant: str, entry: dict) -> None:
+        sinks[variant].write(json.dumps(entry, ensure_ascii=False) + "\n")
+        sinks[variant].flush()
+        done[variant][_row_key(entry)] = entry
+
+    json_family = [v for v in verifiers if verifiers[v].mode == "json"]
+    hashes: dict[tuple, str] = {}
+    for variant in json_family:
+        for row in rows:
+            hashes[(variant, _row_key(row))] = prompt_hash(verifiers[variant], row)
+
+    # Verdicts déjà connus, par empreinte de prompt.
+    known: dict[str, tuple[str, dict]] = {}
+    for variant in json_family:
+        for key, entry in done[variant].items():
+            known.setdefault(hashes[(variant, key)], (variant, entry))
+
+    groups: dict[object, list[tuple[str, dict]]] = {}
+    shared = 0
+    for variant in verifiers:
+        for row in rows:
+            key = _row_key(row)
+            if key in done[variant]:
+                continue
+            if variant in json_family:
+                h = hashes[(variant, key)]
+                if h in known:
+                    source, entry = known[h]
+                    write(variant, {**entry, "prompt_hash": h, "shared_from": source})
+                    shared += 1
+                    continue
+                groups.setdefault(h, []).append((variant, row))
+            else:
+                groups[(variant, key)] = [(variant, row)]
+
+    jobs = list(groups.values())
     # Entrelacées : chaque variante voit la même charge de l'endpoint en moyenne.
     random.Random(seed).shuffle(jobs)
     total = len(jobs)
-    logger.info(f"{total} appels à faire ({len(rows)} paires × {len(verifiers)} variantes)")
+    logger.info(
+        f"{total} appels à faire ({len(rows)} paires × {len(verifiers)} variantes ; "
+        f"{shared} verdicts repris d'un prompt identique)"
+    )
     semaphore = asyncio.Semaphore(concurrency)
     session_id = f"compare_verifier_variants-{os.path.basename(os.path.dirname(run_dir))}"
     counter = {"n": 0}
 
-    async def handle(variant: str, row: dict) -> None:
+    async def handle(members: list[tuple[str, dict]]) -> None:
+        variant, row = members[0]
         verifier = verifiers[variant]
         text, code = row["libelle"], row["current_code"]
 
@@ -202,18 +342,29 @@ async def run_variants(
             "tool_call_count": verification.tool_call_count,
             "second_pass": verification.second_pass,
             "attempt_count": verification.attempt_count,
+            "guideline_fiches": verification.guideline_fiches,
+            "guideline_score": verification.guideline_score,
             "duration_s": duration,
         }
-        sinks[variant].write(json.dumps(entry, ensure_ascii=False) + "\n")
-        sinks[variant].flush()
+        for member_variant, _ in members:
+            h = hashes.get((member_variant, _row_key(row)))
+            write(
+                member_variant,
+                {
+                    **entry,
+                    "prompt_hash": h,
+                    "shared_from": None if member_variant == variant else variant,
+                },
+            )
         logger.info(
-            f"{counter['n']}/{total} [{variant}] {duration:5.1f}s {code} -> "
-            f"{'ok' if verification.is_match else 'rejet'} "
-            f"(alt {verification.alternative_code}, outils {verification.tool_call_count})"
+            f"{counter['n']}/{total} [{'+'.join(v for v, _ in members)}] {duration:5.1f}s "
+            f"{code} -> {'ok' if verification.is_match else 'rejet'} "
+            f"(alt {verification.alternative_code}, outils {verification.tool_call_count}, "
+            f"fiches {verification.guideline_fiches})"
         )
 
     try:
-        await asyncio.gather(*(handle(v, r) for v, r in jobs))
+        await asyncio.gather(*(handle(m) for m in jobs))
     finally:
         for sink in sinks.values():
             sink.close()
@@ -249,8 +400,18 @@ def collect(run_dir: str, sample: pl.DataFrame, variants: list[str]) -> pl.DataF
                 "alternative_score",
                 "p_match",
                 "duration_s",
-                "tool_call_count",
-                "second_pass",
+                *(
+                    c
+                    for c in (
+                        "explanation",
+                        "tool_call_count",
+                        "second_pass",
+                        "guideline_fiches",
+                        "guideline_score",
+                        "shared_from",
+                    )
+                    if c in df.columns
+                ),
             )
         )
     return pl.concat(frames, how="diagonal_relaxed").join(base, on=KEY, how="inner")
@@ -294,6 +455,10 @@ def variant_metrics(df: pl.DataFrame, weighted: bool) -> dict:
         out["tool_call_mean"] = df["tool_call_count"].drop_nulls().mean()
     if "second_pass" in df.columns and df["second_pass"].drop_nulls().len():
         out["second_pass_rate"] = df["second_pass"].drop_nulls().mean()
+    if "guideline_fiches" in df.columns and df["guideline_fiches"].drop_nulls().len():
+        out["guideline_shown_rate"] = df["guideline_fiches"].is_not_null().mean()
+    if "shared_from" in df.columns:
+        out["shared_rate"] = df["shared_from"].is_not_null().mean()
     return out
 
 
@@ -326,9 +491,9 @@ def paired_changes(df: pl.DataFrame, variant: str, against: str) -> dict:
     }
 
 
-def summarize(df: pl.DataFrame, variants: list[str]) -> dict:
+def summarize(df: pl.DataFrame, variants: list[str], fiches: pl.DataFrame | None = None) -> dict:
     order = [REFERENCE, *variants]
-    summary = {"variants": {}, "changes": {}}
+    summary = {"variants": {}, "changes": {}, "sweeps": {}, "relevance": {}}
     for variant in order:
         part = df.filter(pl.col("variant") == variant)
         if not len(part):
@@ -346,7 +511,152 @@ def summarize(df: pl.DataFrame, variants: list[str]) -> dict:
             summary["changes"][f"{variant}_vs_json"] = paired_changes(df, variant, "json")
     if "json" in summary["variants"]:
         summary["changes"]["json_vs_reference"] = paired_changes(df, "json", REFERENCE)
+        for variant in variants:
+            if VARIANTS[variant].guideline and variant in summary["variants"]:
+                summary["sweeps"][variant] = threshold_sweep(df, variant)
+                if fiches is not None:
+                    summary["relevance"][variant] = relevance_breakdown(df, variant, fiches)
     return summary
+
+
+def _against_json(df: pl.DataFrame, variant: str) -> pl.DataFrame:
+    """Les paires d'une variante, avec le verdict `json` à côté."""
+    base = df.filter(pl.col("variant") == "json").select(
+        *KEY,
+        pl.col("verdict").alias("json_verdict"),
+        pl.col("alternative_code").alias("json_alternative_code"),
+        pl.col("duration_s").alias("json_duration_s"),
+    )
+    return df.filter(pl.col("variant") == variant).join(base, on=KEY, how="inner")
+
+
+def threshold_sweep(df: pl.DataFrame, variant: str) -> list[dict]:
+    """La variante rejouée à des seuils plus hauts : sous le seuil, la paire garde le
+    verdict `json` (aucune fiche montrée). Aucun nouvel appel."""
+    j = _against_json(df, variant)
+    if not len(j) or "guideline_score" not in j.columns:
+        return []
+    out = []
+    for t in SWEEP_THRESHOLDS:
+        shown = pl.col("guideline_score").fill_null(-1.0) >= t
+        eff = j.with_columns(
+            pl.when(shown)
+            .then(pl.col("verdict"))
+            .otherwise(pl.col("json_verdict"))
+            .alias("verdict"),
+            pl.when(shown)
+            .then(pl.col("alternative_code"))
+            .otherwise(pl.col("json_alternative_code"))
+            .alias("alternative_code"),
+            pl.when(shown)
+            .then(pl.col("duration_s"))
+            .otherwise(pl.col("json_duration_s"))
+            .alias("duration_s"),
+            shown.alias("shown"),
+        )
+        ok_json = pl.col("json_verdict") == pl.col("expected_match")
+        ok_eff = pl.col("verdict") == pl.col("expected_match")
+        out.append(
+            {
+                "threshold": t,
+                "shown_rate": float(eff["shown"].mean()),
+                "fixed": int(eff.filter(~ok_json & ok_eff).height),
+                "broken": int(eff.filter(ok_json & ~ok_eff).height),
+                **variant_metrics(eff, weighted=True),
+            }
+        )
+    return out
+
+
+def relevance_breakdown(df: pl.DataFrame, variant: str, fiches: pl.DataFrame) -> list[dict]:
+    """Verdicts corrigés / cassés selon ce que cite la première fiche montrée : le code
+    humain, le code jugé, les deux, ou aucun. Dit si l'effet vient des fiches qui
+    parlent du cas, ou d'un changement d'humeur du modèle face à n'importe quel texte."""
+    j = _against_json(df, variant)
+    if not len(j) or "guideline_fiches" not in j.columns:
+        return []
+    codes = {r["fiche_id"]: (r["codes"], r["classes"]) for r in fiches.iter_rows(named=True)}
+
+    def category(row) -> str:
+        shown = row["guideline_fiches"]
+        if not shown:
+            return "sans fiche"
+        c, k = codes.get(shown[0], ([], []))
+        human = cites(c, k, row["expected_code"])
+        judged = cites(c, k, row["current_code"])
+        if row["expected_match"]:
+            return "cite le code (juste)" if judged else "ne cite pas le code (juste)"
+        if human and not judged:
+            return "cite le code humain seul"
+        if human and judged:
+            return "cite les deux codes"
+        if judged:
+            return "cite le code jugé seul"
+        return "ne cite aucun des deux"
+
+    j = j.with_columns(
+        pl.struct("guideline_fiches", "expected_code", "current_code", "expected_match")
+        .map_elements(category, return_dtype=pl.Utf8)
+        .alias("category"),
+        (pl.col("json_verdict") == pl.col("expected_match")).alias("ok_json"),
+        (pl.col("verdict") == pl.col("expected_match")).alias("ok_variant"),
+    )
+    return (
+        j.group_by("category")
+        .agg(
+            pl.len().alias("n"),
+            (~pl.col("ok_json") & pl.col("ok_variant")).sum().alias("fixed"),
+            (pl.col("ok_json") & ~pl.col("ok_variant")).sum().alias("broken"),
+        )
+        .sort("category")
+        .to_dicts()
+    )
+
+
+def review_rows(df: pl.DataFrame, variants: list[str], fiches: pl.DataFrame) -> pl.DataFrame:
+    """Paires dont une variante avec fiches change le verdict `json`, pour relecture
+    (contient des libellés : reste en local)."""
+    titles = dict(zip(fiches["fiche_id"], fiches["title"]))
+    base = df.filter(pl.col("variant") == "json").select(
+        *KEY,
+        pl.col("verdict").alias("json_verdict"),
+        pl.col("alternative_code").alias("json_alternative_code"),
+        pl.col("explanation").alias("json_explanation"),
+    )
+    frames = []
+    for variant in variants:
+        if not VARIANTS[variant].guideline:
+            continue
+        part = df.filter(pl.col("variant") == variant).join(base, on=KEY, how="inner")
+        part = part.filter(pl.col("verdict") != pl.col("json_verdict"))
+        if len(part):
+            frames.append(part)
+    if not frames:
+        return pl.DataFrame()
+    out = pl.concat(frames, how="diagonal_relaxed")
+    return out.with_columns(
+        (pl.col("verdict") == pl.col("expected_match")).alias("variant_ok"),
+        pl.col("guideline_fiches")
+        .map_elements(
+            lambda ids: [titles.get(i, i) for i in ids] if ids is not None else None,
+            return_dtype=pl.List(pl.Utf8),
+        )
+        .alias("guideline_titles"),
+    ).select(
+        "variant",
+        "stratum",
+        *KEY,
+        "expected_match",
+        "json_verdict",
+        "verdict",
+        "variant_ok",
+        "guideline_titles",
+        "guideline_score",
+        "json_alternative_code",
+        "alternative_code",
+        "json_explanation",
+        "explanation",
+    )
 
 
 def _pct(x) -> str:
@@ -377,8 +687,9 @@ def render_report(summary: dict, sample: pl.DataFrame, run_dir: str) -> str:
         "## Résultats pondérés (ramenés à la partie mise de côté)",
         "",
         "| Variante | Rappel des erreurs | Rejets à tort | Alternative = humain "
-        "(erreurs détectées) | Durée moyenne | Durée p90 | Appelle get_notices | Second passage |",
-        "|---|---|---|---|---|---|---|---|",
+        "(erreurs détectées) | Durée moyenne | Durée p90 | Appelle get_notices | Second passage "
+        "| Fiche montrée | Appel partagé |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for variant, m in summary["variants"].items():
         w = m["weighted"]
@@ -386,7 +697,8 @@ def render_report(summary: dict, sample: pl.DataFrame, run_dir: str) -> str:
             f"| {variant} | {_pct(w['error_recall'])} | {_pct(w['false_rejection_rate'])} | "
             f"{_pct(w['alternative_recovers_expected'])} | {_sec(w['duration_mean_s'])} | "
             f"{_sec(w['duration_p90_s'])} | {_pct(w.get('notice_read_rate'))} | "
-            f"{_pct(w.get('second_pass_rate'))} |"
+            f"{_pct(w.get('second_pass_rate'))} | {_pct(w.get('guideline_shown_rate'))} | "
+            f"{_pct(w.get('shared_rate'))} |"
         )
     lines += [
         "",
@@ -427,6 +739,43 @@ def render_report(summary: dict, sample: pl.DataFrame, run_dir: str) -> str:
         lines.append(
             f"| {name} | {c['n']} | {c['changed']} | {c['fixed']} | {c['broken']} | {per} |"
         )
+    if summary.get("sweeps"):
+        lines += [
+            "",
+            "## Fiches : effet du seuil de similarité (pondéré)",
+            "",
+            "Sous le seuil, la paire garde le verdict `json` : aucune fiche n'est montrée. "
+            f"Run fait à {RUN_MIN_SCORE:.2f} ; les seuils plus hauts sont rejoués sans appel. "
+            "Corrigés / cassés : par rapport à `json`, en nombre de paires (non pondéré).",
+            "",
+            "| Variante | Seuil | Fiche montrée | Rappel des erreurs | Rejets à tort | "
+            "Alternative = humain | Corrigés | Cassés |",
+            "|---|---|---|---|---|---|---|---|",
+        ]
+        for variant, rows in summary["sweeps"].items():
+            for r in rows:
+                lines.append(
+                    f"| {variant} | {r['threshold']:.2f} | {_pct(r['shown_rate'])} | "
+                    f"{_pct(r['error_recall'])} | {_pct(r['false_rejection_rate'])} | "
+                    f"{_pct(r['alternative_recovers_expected'])} | {r['fixed']} | {r['broken']} |"
+                )
+    if summary.get("relevance"):
+        lines += [
+            "",
+            "## Fiches : effet selon ce que cite la fiche montrée",
+            "",
+            "Au seuil du run. Pour un code faux : la première fiche cite-t-elle le code "
+            "humain, le code jugé, les deux, aucun ? Pour un code juste : cite-t-elle le "
+            "code ? Corrigés / cassés par rapport à `json`.",
+            "",
+            "| Variante | Ce que cite la fiche | Paires | Corrigés | Cassés |",
+            "|---|---|---|---|---|",
+        ]
+        for variant, rows in summary["relevance"].items():
+            for r in rows:
+                lines.append(
+                    f"| {variant} | {r['category']} | {r['n']} | {r['fixed']} | {r['broken']} |"
+                )
     lines += [
         "",
         "_Version agrégée, sans aucun libellé (données soumises au secret statistique)._",
@@ -435,17 +784,46 @@ def render_report(summary: dict, sample: pl.DataFrame, run_dir: str) -> str:
     return "\n".join(lines)
 
 
-def report(run_dir: str, variants: list[str]) -> None:
+def report(run_dir: str, variants: list[str], fiches_path: str = DEFAULT_FICHES) -> None:
     sample = pl.read_parquet(os.path.join(run_dir, SAMPLE_FILENAME))
     df = collect(run_dir, sample, variants)
     df.write_parquet(os.path.join(run_dir, RESULTS_FILENAME))
-    summary = summarize(df, variants)
+    fiches = None
+    if any(VARIANTS[v].guideline for v in variants) and os.path.exists(fiches_path):
+        fiches = pl.read_parquet(fiches_path).drop("embedding", strict=False)
+        review = review_rows(df, variants, fiches)
+        if len(review):
+            review.write_parquet(os.path.join(run_dir, REVIEW_FILENAME))
+    summary = summarize(df, variants, fiches)
     with open(os.path.join(run_dir, SUMMARY_FILENAME), "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2, default=float)
     text = render_report(summary, sample, run_dir)
     with open(os.path.join(run_dir, REPORT_FILENAME), "w", encoding="utf-8") as f:
         f.write(text)
     print(text)
+
+
+def import_run(source_dir: str, run_dir: str, variants: list[str]) -> list[str]:
+    """Reprend l'échantillon et les checkpoints d'un run précédent (variantes absentes
+    du run courant seulement). Renvoie les variantes reprises."""
+    os.makedirs(run_dir, exist_ok=True)
+    sample = os.path.join(run_dir, SAMPLE_FILENAME)
+    if not os.path.exists(sample):
+        shutil.copy(os.path.join(source_dir, SAMPLE_FILENAME), sample)
+    imported = []
+    for variant in variants:
+        src = checkpoint_path(source_dir, variant)
+        dst = checkpoint_path(run_dir, variant)
+        if os.path.exists(src) and not os.path.exists(dst):
+            shutil.copy(src, dst)
+            imported.append(variant)
+    if imported:
+        path = os.path.join(run_dir, IMPORTED_FILENAME)
+        previous = json.load(open(path)) if os.path.exists(path) else {}
+        previous.update({v: source_dir for v in imported})
+        with open(path, "w") as f:
+            json.dump(previous, f, indent=2)
+    return imported
 
 
 def main() -> None:
@@ -458,7 +836,13 @@ def main() -> None:
     run_p.add_argument("--output", default=DEFAULT_OUTPUT)
     run_p.add_argument("--n-samples", type=int, default=300)
     run_p.add_argument("--seed", type=int, default=0)
-    run_p.add_argument("--variants", default=",".join(VERIFIER_MODES))
+    run_p.add_argument(
+        "--variants",
+        default="modes",
+        help=f"variantes ou groupes ({', '.join(GROUPS)}), séparés par des virgules",
+    )
+    run_p.add_argument("--fiches", default=DEFAULT_FICHES)
+    run_p.add_argument("--import-run", help="run précédent dont reprendre échantillon et verdicts")
     run_p.add_argument("--concurrency", type=int, default=8)
     run_p.add_argument("--resume", action="store_true")
     run_p.add_argument(
@@ -469,28 +853,39 @@ def main() -> None:
 
     rep_p = sub.add_parser("report", help="agréger les checkpoints d'un run")
     rep_p.add_argument("--run-dir", required=True)
-    rep_p.add_argument("--variants", default=",".join(VERIFIER_MODES))
+    rep_p.add_argument("--variants", default="modes")
+    rep_p.add_argument("--fiches", default=DEFAULT_FICHES)
 
     args = parser.parse_args()
-    variants = [v.strip() for v in args.variants.split(",") if v.strip()]
-    unknown = set(variants) - set(VERIFIER_MODES)
-    if unknown:
-        parser.error(f"variantes inconnues : {sorted(unknown)}")
+    try:
+        variants = expand_variants(args.variants)
+    except ValueError as e:
+        parser.error(str(e))
 
     if args.command == "report":
-        report(args.run_dir, variants)
+        report(args.run_dir, variants, args.fiches)
         return
 
     assert_clean(
-        PROMPT_FILES + ["src/evaluation/compare_verifier_variants.py"],
+        PROMPT_FILES
+        + [
+            "src/evaluation/compare_verifier_variants.py",
+            "src/guidelines/index.py",
+            "src/guidelines/fiches.py",
+        ],
         allow_dirty=args.allow_dirty,
     )
     run_dir = os.path.join(args.output, run_subpath(allow_dirty=args.allow_dirty))
+    resume = args.resume
+    if args.import_run:
+        imported = import_run(args.import_run, run_dir, variants)
+        logger.info(f"Repris de {args.import_run} : échantillon, {imported or 'aucune variante'}")
+        resume = True
     os.makedirs(run_dir, exist_ok=True)
     graph = Graph(neo4j_config)
 
     sample_path = os.path.join(run_dir, SAMPLE_FILENAME)
-    if args.resume and os.path.exists(sample_path):
+    if os.path.exists(sample_path) and resume:
         sample = pl.read_parquet(sample_path)
     else:
         pairs, _ = prepare_expected_pairs(
@@ -504,9 +899,20 @@ def main() -> None:
         + f") -> {run_dir}"
     )
 
-    verifiers = {v: MatchVerifier(graph, mode=v) for v in variants}
-    asyncio.run(run_variants(sample, verifiers, run_dir, args.concurrency, args.resume, args.seed))
-    report(run_dir, variants)
+    base_provider = None
+    if any(VARIANTS[v].guideline for v in variants):
+        index = GuidelineIndex.load(args.fiches)
+        base_provider = GuidelineProvider(index, GuidelineConfig())
+        base_provider.prefetch(sample["libelle"].to_list())
+    verifiers = {}
+    for variant in variants:
+        spec = VARIANTS[variant]
+        provider = None
+        if spec.guideline is not None:
+            provider = base_provider.with_config(**spec.guideline.__dict__)
+        verifiers[variant] = MatchVerifier(graph, mode=spec.mode, guidelines=provider)
+    asyncio.run(run_variants(sample, verifiers, run_dir, args.concurrency, resume, args.seed))
+    report(run_dir, variants, args.fiches)
 
 
 if __name__ == "__main__":
