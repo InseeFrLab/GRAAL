@@ -50,6 +50,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import time
 from collections import Counter
 from datetime import datetime
@@ -444,6 +445,35 @@ def ablation_metrics(rows: list[dict]) -> dict:
     }
 
 
+def load_golden(args) -> tuple[list, list, list]:
+    """Libellés, labels retenus et métadonnées d'annotation du vivier demandé."""
+    with storage.open_path(args.golden, "rb") as f:
+        df = pl.read_parquet(f)
+    if args.subset == "representative":
+        df = df.filter(pl.col("in_representative_subset"))
+    elif args.subset == "triple":
+        df = df.filter(pl.col("annotation_sources").list.contains("triple_annot_2025"))
+    elif args.subset == "double":
+        df = df.filter(pl.col("n_annotations") == 2)
+    if args.n and args.n < df.height:
+        df = df.sample(n=args.n, seed=args.seed)
+    texts, golds = df["libelle"].to_list(), df["apet2025"].to_list()
+    metas = [
+        {
+            # « XXXXX » = jugé inclassable par un annotateur : pas un code à comparer.
+            "annotations": [a for a in m["apet2025_annotations"] if a != "XXXXX"],
+            "unanimous": m["unanimous"],
+            "n_agree": max(
+                Counter(a for a in m["apet2025_annotations"] if a != "XXXXX").values(),
+                default=0,
+            ),
+            "source": m["source"],
+        }
+        for m in df.select("apet2025_annotations", "unanimous", "source").to_dicts()
+    ]
+    return texts, golds, metas
+
+
 async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--golden", default=GOLDEN_SET)
@@ -472,37 +502,36 @@ async def main() -> int:
         "--no-search", action="store_true", help="ablation : sans l'outil search_notices"
     )
     parser.add_argument("--out", default=None)
+    parser.add_argument(
+        "--retry-failed",
+        metavar="DOSSIER",
+        default=None,
+        help="relancer seulement les libellés en erreur (timeout…) d'un run existant ; "
+        "les autres lignes sont gardées et les métriques recalculées sur l'ensemble",
+    )
     args = parser.parse_args()
 
-    out_dir = args.out or os.path.join(
-        "eval", "results", f"summary_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-    )
+    if args.retry_failed:
+        out_dir = args.retry_failed
+        pred_path = os.path.join(out_dir, "predictions.jsonl")
+        backup = os.path.join(out_dir, "predictions_before_retry.jsonl")
+        # Copie du run d'origine, faite une seule fois si on relance plusieurs fois.
+        if not os.path.exists(backup):
+            shutil.copyfile(pred_path, backup)
+        with open(pred_path, encoding="utf-8") as f:
+            previous = [json.loads(line) for line in f]
+        kept = [r for r in previous if not r.get("error")]
+        failed = [r for r in previous if r.get("error")]
+        texts, golds = [r["text"] for r in failed], [r["gold"] for r in failed]
+        meta_keys = ("annotations", "unanimous", "n_agree", "source")
+        metas = [{k: r[k] for k in meta_keys if k in r} for r in failed]
+    else:
+        out_dir = args.out or os.path.join(
+            "eval", "results", f"summary_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        )
+        kept = []
+        texts, golds, metas = load_golden(args)
     os.makedirs(out_dir, exist_ok=True)
-
-    with storage.open_path(args.golden, "rb") as f:
-        df = pl.read_parquet(f)
-    if args.subset == "representative":
-        df = df.filter(pl.col("in_representative_subset"))
-    elif args.subset == "triple":
-        df = df.filter(pl.col("annotation_sources").list.contains("triple_annot_2025"))
-    elif args.subset == "double":
-        df = df.filter(pl.col("n_annotations") == 2)
-    if args.n and args.n < df.height:
-        df = df.sample(n=args.n, seed=args.seed)
-    texts, golds = df["libelle"].to_list(), df["apet2025"].to_list()
-    metas = [
-        {
-            # « XXXXX » = jugé inclassable par un annotateur : pas un code à comparer.
-            "annotations": [a for a in m["apet2025_annotations"] if a != "XXXXX"],
-            "unanimous": m["unanimous"],
-            "n_agree": max(
-                Counter(a for a in m["apet2025_annotations"] if a != "XXXXX").values(),
-                default=0,
-            ),
-            "source": m["source"],
-        }
-        for m in df.select("apet2025_annotations", "unanimous", "source").to_dicts()
-    ]
     logger.info(f"{len(texts)} libellés à classer, sorties dans {out_dir}")
 
     graph = Graph(neo4j_config)
@@ -517,6 +546,8 @@ async def main() -> int:
     semaphore = asyncio.Semaphore(args.concurrency)
     rows: list[dict] = []
     with open(os.path.join(out_dir, "predictions.jsonl"), "w", encoding="utf-8") as ckpt:
+        for row in kept:
+            ckpt.write(json.dumps(row, ensure_ascii=False) + "\n")
 
         async def worker(text, gold, meta):
             async with semaphore:
@@ -541,6 +572,7 @@ async def main() -> int:
 
         await asyncio.gather(*(worker(t, g, m) for t, g, m in zip(texts, golds, metas)))
 
+    rows = kept + rows
     metrics = compute_metrics(rows)
     if args.verify:
         metrics["ablation"] = ablation_metrics(rows)
@@ -549,6 +581,7 @@ async def main() -> int:
         subset=args.subset,
         thinking=args.thinking,
         seed=args.seed,
+        retried=len(texts) if args.retry_failed else None,
         model=os.environ.get("GENERATION_MODEL"),
     )
     with open(os.path.join(out_dir, "metrics.json"), "w", encoding="utf-8") as f:
