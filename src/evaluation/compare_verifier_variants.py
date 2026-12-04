@@ -345,7 +345,13 @@ async def run_variants(
                 h = hashes[(variant, key)]
                 if h in known:
                     source, entry = known[h]
-                    write(variant, {**entry, "prompt_hash": h, "shared_from": source})
+                    # Clé de la ligne courante : deux lignes de même prompt peuvent
+                    # différer par le code attendu (même libellé, même code jugé,
+                    # deux codes humains).
+                    write(
+                        variant,
+                        {**entry, **row, "prompt_hash": h, "shared_from": source},
+                    )
                     shared += 1
                     continue
                 groups.setdefault(h, []).append((variant, row))
@@ -404,14 +410,16 @@ async def run_variants(
             "guideline_score": verification.guideline_score,
             "duration_s": duration,
         }
-        for member_variant, _ in members:
-            h = hashes.get((member_variant, _row_key(row)))
+        for member_variant, member_row in members:
+            h = hashes.get((member_variant, _row_key(member_row)))
+            first = member_variant == variant and _row_key(member_row) == _row_key(row)
             write(
                 member_variant,
                 {
                     **entry,
+                    **member_row,
                     "prompt_hash": h,
-                    "shared_from": None if member_variant == variant else variant,
+                    "shared_from": None if first else variant,
                 },
             )
         logger.info(

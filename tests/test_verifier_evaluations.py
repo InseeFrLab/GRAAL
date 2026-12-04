@@ -208,3 +208,56 @@ def test_variant_metrics_agreements():
     # Majorité définie sur a, b, c : juste sur a et c.
     assert m["majority_agreement"] == pytest.approx(2 / 3)
     assert m["by_stratum"]["unanime_faux"]["accept_rate"] == 1.0
+
+
+def test_shared_call_keeps_each_row_key(tmp_path):
+    # Même libellé, même code jugé, deux codes humains : un seul appel (même prompt),
+    # mais chaque ligne garde sa clé dans le checkpoint.
+    import asyncio
+    from types import SimpleNamespace
+
+    from src.agents.closers.match_verifier import MatchAssessment
+    from src.evaluation.compare_verifier_variants import checkpoint_path, run_variants
+
+    calls = []
+
+    class FakeVerifier:
+        mode = "json"
+        guidelines = None
+
+        def build_prompt(self, inp, guideline=None):
+            return f"{inp.activity}|{inp.code}"
+
+        def get_instructions(self):
+            return "instructions"
+
+        def get_output_type(self):
+            return MatchAssessment
+
+        async def __call__(self, inp):
+            calls.append(inp.activity)
+            return SimpleNamespace(
+                is_match=True,
+                match_score=90,
+                alternative_code="0112Z",
+                alternative_score=10,
+                explanation="",
+                p_match=1.0,
+                tool_call_count=0,
+                second_pass=None,
+                attempt_count=1,
+                guideline_fiches=None,
+                guideline_score=None,
+            )
+
+    sample = pl.DataFrame(
+        {
+            "libelle": ["plats préparés", "plats préparés"],
+            "current_code": ["1085Z", "1085Z"],
+            "expected_code": ["5610C", "1085Z"],
+        }
+    )
+    asyncio.run(run_variants(sample, {"json": FakeVerifier()}, str(tmp_path), 2, False, 0))
+    assert len(calls) == 1
+    written = pl.read_ndjson(checkpoint_path(str(tmp_path), "json"))
+    assert sorted(written["expected_code"]) == ["1085Z", "5610C"]
