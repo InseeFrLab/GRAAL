@@ -127,3 +127,18 @@ def test_cites_by_subclass_or_class():
     assert cites(["46.19B"], [], "4619B")
     assert cites([], ["47.91"], "47.91A")
     assert not cites(["46.19B"], ["47.91"], "4618Z")
+
+
+def test_placebo_pick_is_stable_and_avoids_relevant_fiches():
+    from src.guidelines.index import _placebo_pick
+
+    rows = [
+        {"fiche_id": f"f{i}", "codes": ["46.19B"] if i < 3 else [], "classes": []}
+        for i in range(10)
+    ]
+    picked = _placebo_pick(rows, "agent commercial", "4619B", avoid={"f3", "f4"}, n=2)
+    ids = {r["fiche_id"] for r in picked}
+    assert len(ids) == 2
+    assert not ids & {"f0", "f1", "f2", "f3", "f4"}  # citent le code, ou trop proches
+    again = _placebo_pick(rows, "agent commercial", "4619B", avoid={"f3", "f4"}, n=2)
+    assert [r["fiche_id"] for r in again] == [r["fiche_id"] for r in picked]

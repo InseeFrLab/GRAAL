@@ -31,7 +31,7 @@ from src.guidelines.fiches import split_passages  # noqa: E402
 
 
 def test_expand_variants_groups_and_dedup():
-    assert expand_variants("modes") == ["json", "tool_verdict", "second_pass"]
+    assert expand_variants("modes") == ["json", "tool_verdict", "second_pass", "json_rep"]
     fiches = expand_variants("fiches,json")
     assert fiches[0] == "json" and fiches.count("json") == 1
     assert fiches == GROUPS["fiches"]

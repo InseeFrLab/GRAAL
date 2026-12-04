@@ -158,3 +158,23 @@ def test_variant_metrics_recall_and_recovery():
     assert m["false_rejection_rate"] == 0.5
     # L'erreur détectée a pour alternative le code attendu.
     assert m["alternative_recovers_expected"] == 1.0
+
+
+def test_p_match_read_in_xml_tool_call():
+    # Format des appels d'outil de qwen4 : paramètres en XML, booléen après un saut de
+    # ligne ; la clé voisine is_match_score ne doit pas être prise pour lui.
+    tokens = [
+        _tok("<think>"),
+        _tok("is_match true"),
+        _tok("</think>"),
+        _tok("<tool_call>\n<function=soumettre_verdict>\n"),
+        _tok("<parameter=is"),
+        _tok("_match>"),
+        _tok("\n"),
+        _tok("false", top=[("false", -0.1), ("true", -2.4)]),
+        _tok("\n</parameter>\n<parameter=is_match_score>\n"),
+        _tok("9", top=[("9", -0.1)]),
+        _tok("\n</parameter>\n</function>\n</tool_call>"),
+    ]
+    p = p_match_from_token_logprobs(tokens)
+    assert p is not None and p < 0.2

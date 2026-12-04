@@ -105,8 +105,10 @@ INCOMPATIBLE_BELOW = 40
 # `"is_match"` du JSON final. Cherché sur le texte reconstitué token à token, pas sur
 # la chaîne finale : c'est la position dans la séquence de tokens qui nous intéresse.
 # La clé voisine `"is_match_score"` ne peut pas être confondue avec elle — le guillemet
-# fermant fait partie du motif.
-_IS_MATCH_KEY = re.compile(r'"is_match"\s*:\s*$')
+# fermant fait partie du motif. Deux écritures : JSON (`"is_match": true`, sortie
+# structurée, et appels d'outil de qwen3-6) et XML (`<parameter=is_match>\ntrue`, appels
+# d'outil de qwen4) ; le `>` joue pour la seconde le rôle du guillemet fermant.
+_IS_MATCH_KEY = re.compile(r'(?:"is_match"\s*:|<parameter=is_match>)\s*$')
 
 # Comment le modèle rend son verdict (cf. MatchVerifier, paramètre `mode`).
 #
@@ -490,6 +492,13 @@ class MatchVerifier(BaseAgent):
             # côté de la demande de notices ne les aurait pas lues).
             settings["tool_choice"] = "required"
             settings["parallel_tool_calls"] = False
+        else:
+            # Sortie structurée : selon le serveur, `response_format` empêche ou non les
+            # appels d'outil. Avec qwen3-6-35b-moe il les empêchait (le mode `json` n'a
+            # jamais lu de notice) ; qwen4-35b-moe, lui, appelle get_notices en boucle
+            # malgré le schéma et épuise les tours. `none` fixe le comportement
+            # historique quel que soit le serveur : lire des notices, c'est `tool_verdict`.
+            settings["tool_choice"] = "none"
         return ModelSettings(**settings)
 
     def get_instructions(self) -> str:

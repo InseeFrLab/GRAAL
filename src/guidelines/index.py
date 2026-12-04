@@ -32,7 +32,9 @@ Usage :
 
 import argparse
 import logging
+import hashlib
 import os
+import random
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -103,6 +105,10 @@ class GuidelineConfig:
     rerank_bonus: float = 0.0
     min_score: float = 0.60
     framing: str = "authoritative"  # "authoritative" | "neutral"
+    # Témoin : montre, aux mêmes paires (même seuil sur la vraie fiche), une fiche
+    # tirée au hasard qui ne cite pas le code jugé et ne fait pas partie des plus
+    # proches. Sépare l'effet du contenu de celui d'un texte de consignes en plus.
+    placebo: bool = False
 
     def __post_init__(self):
         if self.unit not in ("fiche", "passage"):
@@ -257,6 +263,15 @@ class GuidelineProvider:
             for text, vec in zip(chunk, self.index.embed_queries(chunk)):
                 self._vectors[text] = vec
 
+    def _placebo_hits(self, activity: str, code: str | None, real: list[Hit]) -> list[Hit]:
+        near = self.index.retrieve(self._vectors[activity], unit="fiche", k=10)
+        avoid = {h.fiche_id for h in near} | {h.fiche_id for h in real}
+        picked = _placebo_pick(self.index._fiche_rows, activity, code, avoid, len(real))
+        return [
+            Hit(r["fiche_id"], r["title"], h.score, h.score, None, False)
+            for r, h in zip(picked, real)
+        ]
+
     def lookup(
         self, activity: str, code: str | None, exclude: set[str] = frozenset()
     ) -> GuidelineContext | None:
@@ -275,6 +290,8 @@ class GuidelineProvider:
         hits = [h for h in hits if h.fiche_id not in exclude and h.score >= c.min_score][: c.k]
         if not hits:
             return None
+        if c.placebo:
+            hits = self._placebo_hits(activity, code, hits)
         blocks = [f"Fiche « {h.title} » :\n{self.index.render(h, c.content)}" for h in hits]
         return GuidelineContext(
             text="\n\n".join(blocks),
@@ -283,6 +300,18 @@ class GuidelineProvider:
             titles=[h.title for h in hits],
             score=hits[0].score,
         )
+
+
+def _placebo_pick(rows: list[dict], activity: str, code: str | None, avoid: set[str], n: int):
+    """`n` fiches tirées au hasard (graine : le libellé et le code, donc stable d'un run
+    à l'autre), hors `avoid` et hors fiches qui citent le code jugé."""
+    candidates = [
+        r
+        for r in rows
+        if r["fiche_id"] not in avoid and not (code and cites(r["codes"], r["classes"], code))
+    ]
+    seed = int(hashlib.sha256(f"{activity}|{code}".encode()).hexdigest()[:16], 16)
+    return random.Random(seed).sample(candidates, min(n, len(candidates)))
 
 
 def coverage_pairs(

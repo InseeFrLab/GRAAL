@@ -129,6 +129,9 @@ SWEEP_THRESHOLDS = (0.60, 0.65, 0.70, 0.75)
 class VariantSpec:
     mode: str
     guideline: GuidelineConfig | None = None
+    # > 0 : même prompt rejoué à dessein (mesure du bruit d'un run à l'autre) ; n'est
+    # pas partagé avec la variante dont il reprend le prompt.
+    replicate: int = 0
 
 
 _PASSAGE_FULL = GuidelineConfig(unit="passage", content="full", min_score=RUN_MIN_SCORE)
@@ -136,6 +139,8 @@ _PASSAGE_FULL = GuidelineConfig(unit="passage", content="full", min_score=RUN_MI
 # Chaque variante à fiches ne change qu'un réglage de `passage_full`.
 VARIANTS: dict[str, VariantSpec] = {
     "json": VariantSpec("json"),
+    # témoin de bruit : `json` rejoué, sur le même modèle et dans le même run
+    "json_rep": VariantSpec("json", replicate=1),
     "tool_verdict": VariantSpec("tool_verdict"),
     "second_pass": VariantSpec("second_pass"),
     # unité de recherche : la fiche (titre + début) au lieu des passages
@@ -149,12 +154,20 @@ VARIANTS: dict[str, VariantSpec] = {
     "passage_full_k2": VariantSpec("json", replace(_PASSAGE_FULL, k=2)),
     # présentation : pour information, sans primauté sur la notice
     "passage_full_neutral": VariantSpec("json", replace(_PASSAGE_FULL, framing="neutral")),
+    # les deux réglages favorables du premier run (index par fiche, présentation neutre)
+    "fiche_full_neutral": VariantSpec(
+        "json", replace(_PASSAGE_FULL, unit="fiche", framing="neutral")
+    ),
+    # témoin : même réglage, aux mêmes paires, une fiche tirée au hasard sans rapport
+    "placebo_neutral": VariantSpec(
+        "json", replace(_PASSAGE_FULL, unit="fiche", framing="neutral", placebo=True)
+    ),
     # avec les modes qui lisent d'autres notices
     "second_pass+passage_full": VariantSpec("second_pass", _PASSAGE_FULL),
     "tool_verdict+passage_full": VariantSpec("tool_verdict", _PASSAGE_FULL),
 }
 GROUPS = {
-    "modes": list(VERIFIER_MODES),
+    "modes": [*VERIFIER_MODES, "json_rep"],
     "fiches": ["json", *(name for name, spec in VARIANTS.items() if spec.guideline)],
 }
 
@@ -230,7 +243,8 @@ def prompt_hash(verifier: MatchVerifier, row: dict) -> str:
         else None
     )
     prompt = verifier.build_prompt(inp, guideline=guideline)
-    return hashlib.sha256(prompt.encode()).hexdigest()[:16]
+    salt = f"|replicate={getattr(verifier, 'replicate', 0)}"
+    return hashlib.sha256((prompt + salt).encode()).hexdigest()[:16]
 
 
 def _row_key(row: dict) -> tuple:
@@ -729,7 +743,9 @@ def render_report(summary: dict, sample: pl.DataFrame, run_dir: str) -> str:
         "## Verdicts qui changent (paires jugées par les deux)",
         "",
         "Corrigé : le verdict devient juste ; cassé : il devient faux. "
-        "`json_vs_reference` mesure le bruit d'un run à l'autre à prompt égal.",
+        "`json_rep_vs_json` mesure le bruit d'un run à l'autre à prompt égal, sur le même "
+        "modèle ; `json_vs_reference` compare au run de référence (autre commit, peut-être "
+        "autre modèle).",
         "",
         "| Comparaison | Paires | Verdicts changés | Corrigés | Cassés | "
         + " | ".join(f"Corrigés / cassés ({s})" for s in STRATA)
@@ -915,6 +931,7 @@ def main() -> None:
         if spec.guideline is not None:
             provider = base_provider.with_config(**spec.guideline.__dict__)
         verifiers[variant] = MatchVerifier(graph, mode=spec.mode, guidelines=provider)
+        verifiers[variant].replicate = spec.replicate
     asyncio.run(run_variants(sample, verifiers, run_dir, args.concurrency, resume, args.seed))
     report(run_dir, variants, args.fiches)
 

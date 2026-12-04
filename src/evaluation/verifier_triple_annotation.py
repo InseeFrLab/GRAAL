@@ -614,6 +614,7 @@ def main() -> None:
         spec = VARIANTS[variant]
         provider = base_provider.with_config(**spec.guideline.__dict__) if spec.guideline else None
         verifiers[variant] = MatchVerifier(graph, mode=spec.mode, guidelines=provider)
+        verifiers[variant].replicate = spec.replicate
     asyncio.run(
         run_variants(
             sample.select(*KEY).unique(maintain_order=True),
