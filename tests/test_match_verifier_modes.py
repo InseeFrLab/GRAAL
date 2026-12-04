@@ -178,3 +178,16 @@ def test_p_match_read_in_xml_tool_call():
     ]
     p = p_match_from_token_logprobs(tokens)
     assert p is not None and p < 0.2
+
+
+def test_build_sample_excludes_previous_draw(monkeypatch):
+    import src.evaluation.compare_verifier_variants as cvv
+
+    monkeypatch.setattr(cvv, "is_holdout", lambda _: True)
+    pairs, reference = _pairs_and_reference()
+    first = build_sample(pairs, reference, n_samples=6, seed=0)
+    second = build_sample(pairs, reference, n_samples=6, seed=1, exclude=first)
+    key = ["libelle", "current_code", "expected_code"]
+    assert len(second.join(first.select(key), on=key, how="semi")) == 0
+    # Poids rapportés à la strate entière (10 paires par strate, 2 tirées).
+    assert set(second["weight"]) == {5.0}

@@ -189,12 +189,19 @@ def checkpoint_path(run_dir: str, variant: str) -> str:
 
 
 def build_sample(
-    pairs: pl.DataFrame, reference: pl.DataFrame, n_samples: int, seed: int
+    pairs: pl.DataFrame,
+    reference: pl.DataFrame,
+    n_samples: int,
+    seed: int,
+    exclude: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """Paires mises de côté, stratifiées sur le run de référence, avec leur poids.
 
     `reference` est le parquet du run complet (mode `json`) ; ses verdicts sont gardés
     dans les colonnes `reference_*` pour mesurer le bruit d'un run à l'autre.
+    `exclude` : paires d'un tirage précédent, écartées pour en tirer un second
+    disjoint (confirmation). Le poids reste rapporté à la strate entière : un tirage
+    au hasard dans le reste est encore un tirage au hasard dans la strate.
     """
     ref = reference.select(
         "libelle",
@@ -223,11 +230,14 @@ def build_sample(
     parts = []
     for stratum in STRATA:
         group = holdout.filter(pl.col("stratum") == stratum)
+        size = len(group)
+        if exclude is not None:
+            group = group.join(exclude.select(KEY), on=KEY, how="anti")
         n = min(per_stratum, len(group))
         parts.append(
             group.sample(n=n, seed=seed).with_columns(
-                pl.lit(len(group) / n if n else 0.0).alias("weight"),
-                pl.lit(len(group)).alias("stratum_size"),
+                pl.lit(size / n if n else 0.0).alias("weight"),
+                pl.lit(size).alias("stratum_size"),
             )
         )
     return pl.concat(parts)
@@ -857,6 +867,10 @@ def main() -> None:
     run_p.add_argument("--n-samples", type=int, default=300)
     run_p.add_argument("--seed", type=int, default=0)
     run_p.add_argument(
+        "--exclude-sample",
+        help="sample.parquet d'un run précédent : tirer des paires disjointes (confirmation)",
+    )
+    run_p.add_argument(
         "--variants",
         default="modes",
         help=f"variantes ou groupes ({', '.join(GROUPS)}), séparés par des virgules",
@@ -911,7 +925,10 @@ def main() -> None:
         pairs, _ = prepare_expected_pairs(
             pl.read_parquet(args.pairs), graph, "libelle", "apet_finale", "apet_manual"
         )
-        sample = build_sample(pairs, pl.read_parquet(args.reference), args.n_samples, args.seed)
+        exclude = pl.read_parquet(args.exclude_sample) if args.exclude_sample else None
+        sample = build_sample(
+            pairs, pl.read_parquet(args.reference), args.n_samples, args.seed, exclude
+        )
         sample.write_parquet(sample_path)
     logger.info(
         f"Échantillon : {len(sample)} paires ("
