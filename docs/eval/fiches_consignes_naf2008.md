@@ -6,31 +6,131 @@ soumis au secret statistique. Les sorties détaillées restent en local, sous `d
 
 ## En bref
 
-1. **Le bruit domine.** À prompt identique, le MatchVerifier change environ **9 à 10 %** de
-   ses verdicts d'un run à l'autre. `p_match` est en pratique binaire : aucune paire entre
-   0,1 et 0,9, car le modèle tranche pendant son raisonnement. Tout écart entre variantes se lit
-   donc en corrigés / cassés appariés, contre ce bruit.
-2. **Modes de rendu des notices** (300 paires, run complet) :
-   - `tool_verdict` (le verdict devient un outil, le modèle peut lire des notices) : même
-     rappel, un peu moins de rejets à tort (14,7 % contre 17,6 %), **environ 30 % plus rapide**.
-     Le modèle appelle `get_notices` dans 19 % des cas.
-   - `second_pass` (relance avec la notice de l'alternative si le verdict est serré) :
-     +7 points de rappel des erreurs. C'est le seul effet net, et il porte sur la strate
-     `erreur` (9 corrigés, 1 cassé, test du signe p ≈ 0,02).
-3. **Fiches de consignes** (grille partielle, environ 90 paires par variante) :
-   - présentée **« pour information »** (`passage_full_neutral`), la fiche corrige
-     **7 verdicts et n'en casse aucun** (p ≈ 0,02) ;
-   - présentée comme **faisant foi** (`passage_full`, `passage_ctx`), elle casse autant ou
-     plus qu'elle ne corrige, et fait monter les rejets à tort ;
-   - à confirmer sur le run complet (reprenable).
-4. **Triple annotation** (nouvelle vérité terrain, 2 ou 3 annotateurs par libellé) :
-   - sur les codes **FASTTEXT que tous les annotateurs valident**, le modèle en **rejette
-     près de la moitié** ;
-   - sur les codes AUTO, il les accepte presque tous ;
-   - les fiches ne changent rien à ce biais.
+Deux campagnes :
+- **3 décembre, `qwen3-6-35b-moe`** : modes complets, fiches et triple annotation
+  partiels. Le modèle a ensuite été retiré de l'endpoint (sections 2 à 4).
+- **4 décembre, `qwen4-35b-moe`** : tout complet, avec un placebo et un témoin de bruit
+  (section 0). **C'est sur ce modèle qu'il faut décider.**
 
-   Le premier gisement est donc la sévérité du vérificateur sur les libellés difficiles,
-   plus que l'apport de consignes.
+Sur `qwen4-35b-moe` :
+
+1. **Le changement de modèle pèse plus que tout le reste.**
+   - qwen4 est **10 fois plus rapide** : 4,3 s par appel contre 42,7 s.
+   - Il est bien **moins sévère** : rejets à tort 8,3 % contre 17,6 %, mais rappel des
+     erreurs 40 % contre 56 %.
+   - Sur la triple annotation, il est d'accord avec un annotateur dans 81,5 % des cas, contre
+     83,9 % entre deux annotateurs : il est presque au plafond humain (74,8 % avec qwen3-6).
+   - Son bruit d'un run à l'autre est d'environ **5 %** des verdicts (`json_rep`), contre
+     9-10 % pour qwen3-6.
+2. **Les fiches apportent un peu, et c'est bien leur contenu qui compte.**
+   - Indexées par passage (`passage_full`), elles donnent 18 corrigés pour 9 cassés sur
+     300 paires. Le rappel monte de 40 % à 46 % et les rejets à tort baissent de 8,3 % à 6,0 %.
+   - Le placebo (une fiche sans rapport, montrée aux mêmes paires) fait 9 contre 6, comme le
+     bruit (`json_rep`, 9 contre 6).
+   - Sur la triple annotation, les vraies fiches font +3 à +5 net et le placebo −5 ; l'effet
+     reste faible.
+   - Aucun test isolé n'est significatif au seuil de 5 % ; c'est la cohérence d'ensemble qui
+     plaide pour un effet réel. Toutes les variantes par passage sont positives, et le seuil
+     de 0,65 nettoie les cassés (14 contre 5).
+   - **La présentation neutre** ne tient plus sur ce modèle : l'effet vu la veille sur
+     qwen3-6 venait d'un run partiel.
+3. **`tool_verdict` et `second_pass` ne servent plus.**
+   - qwen4 lit des notices dans 62 % des cas en `tool_verdict`, sans aucun gain (14 contre
+     16), pour un temps de calcul presque doublé.
+   - `second_pass` casse plus qu'il ne corrige sur la triple annotation (9 contre 19).
+4. **Limites qui restent :**
+   - le modèle laisse passer 9 des 12 codes que tous les annotateurs rejettent ;
+   - il accepte 81 % des cas litigieux, quelle que soit la part d'annotateurs qui les valident ;
+   - sur les codes FASTTEXT, l'écart s'est réduit sans disparaître : 78 % des codes validés
+     par tous sont acceptés, contre 96 % pour les codes AUTO.
+5. **Correctif nécessaire pour passer à qwen4.** qwen4 appelle `get_notices` en boucle
+   malgré la sortie structurée, et le vérificateur par défaut plantait (`MaxTurnsExceeded`).
+   `tool_choice="none"` en modes `json` et `second_pass` rétablit le comportement attendu
+   (commit c498064).
+
+## 0. Résultats sur `qwen4-35b-moe` (4 décembre, runs complets)
+
+### Grille sur les 300 paires mises de côté (mêmes paires que la veille)
+
+Les métriques sont pondérées ; corrigés / cassés sont comptés par rapport à `json`, sur les
+300 paires. Le seuil de similarité est de 0,60 ; une fiche est montrée pour 85 à 88 % des
+paires.
+
+| Variante | Rappel des erreurs | Rejets à tort | Durée | Changés | Corrigés | Cassés |
+|---|---|---|---|---|---|---|
+| json | 40,3 % | 8,3 % | 4,3 s | — | — | — |
+| json_rep (bruit) | 41,0 % | 6,6 % | 4,4 s | 15 | 9 | 6 |
+| tool_verdict | 40,1 % | 8,7 % | 7,6 s | 30 | 14 | 16 |
+| second_pass | 42,1 % | 7,9 % | 6,8 s | 15 | 8 | 7 |
+| placebo_neutral | 41,2 % | 6,6 % | 4,6 s | 15 | 9 | 6 |
+| **passage_full** | **46,1 %** | **6,0 %** | 4,6 s | 27 | **18** | **9** |
+| passage_full_rerank | 45,2 % | 5,8 % | 4,6 s | 27 | 18 | 9 |
+| passage_full_k2 | 45,4 % | 6,0 % | 4,5 s | 30 | 19 | 11 |
+| passage_ctx | 42,9 % | 5,8 % | 4,6 s | 26 | 16 | 10 |
+| fiche_full | 41,7 % | 7,2 % | 4,6 s | 22 | 13 | 9 |
+| passage_full_neutral | 41,9 % | 5,2 % | 4,7 s | 27 | 16 | 11 |
+| fiche_full_neutral | 39,3 % | 5,2 % | 4,7 s | 18 | 10 | 8 |
+| second_pass + passage_full | 43,5 % | 5,8 % | 6,5 s | 33 | 20 | 13 |
+| tool_verdict + passage_full | 42,8 % | 6,8 % | 7,6 s | 34 | 19 | 15 |
+
+**Seuil (`passage_full`, rejoué sans appel) :**
+
+| Seuil | Fiche montrée | Corrigés | Cassés |
+|---|---|---|---|
+| 0,60 | 88 % | 18 | 9 |
+| 0,65 | 70 % | 14 | 5 |
+| 0,70 | 45 % | 9 | 4 |
+| 0,75 | 18 % | 7 | 2 |
+
+Le seuil de 0,65 garde l'essentiel du gain en divisant presque les cassés par deux.
+
+**Ce que cite la fiche (`passage_full`) :** les corrections viennent de fiches qui citent
+le code humain, le code jugé ou les deux (9 corrigés, 5 cassés), mais aussi de fiches qui
+n'en citent aucun (5 corrigés, 2 cassés), et de fiches qui citent un code jugé juste
+(4 corrigés, 1 cassé). Le placebo ne corrige que 9 verdicts, pour 6
+cassés.
+
+### Triple annotation (600 tâches, toutes annotées 2 ou 3 fois)
+
+| Variante | Accord majorité | Accord modèle-annotateur | Corrigés | Cassés |
+|---|---|---|---|---|
+| json | 85,5 % | 81,5 % | — | — |
+| json_rep (bruit) | 85,1 % | 81,4 % | 8 | 10 |
+| tool_verdict | 84,9 % | 81,1 % | 13 | 16 |
+| second_pass | 83,7 % | 80,0 % | 9 | 19 |
+| placebo_neutral | 84,6 % | 81,0 % | 8 | 13 |
+| passage_full | 86,0 % | 81,9 % | 21 | 18 |
+| passage_full_neutral | 86,4 % | 82,2 % | 20 | 15 |
+| fiche_full_neutral | 86,4 % | 82,1 % | 20 | 15 |
+
+L'accord moyen entre deux annotateurs est de 83,9 %.
+
+| Code jugé (json) | Strate | Tâches | Accepté par le modèle |
+|---|---|---|---|
+| AUTO | unanime_ok | 317 | 96 % |
+| AUTO | litigieux | 58 | 97 % |
+| AUTO | unanime_faux | 11 | 73 % |
+| FASTTEXT | unanime_ok | 151 | 78 % |
+| FASTTEXT | litigieux | 62 | 66 % |
+
+Cas litigieux (json) : 67 % des codes validés par 1 annotateur sur 3 sont acceptés, 90 % à
+1 sur 2, 79 % à 2 sur 3. Le modèle accepte presque tous les codes AUTO, même ceux que les
+humains discutent. `p_match` reste binaire.
+
+### Recommandation
+
+1. **Passer à `qwen4-35b-moe`**, avec le correctif `tool_choice="none"`. C'est la décision
+   qui pèse le plus : 10 fois moins cher, proche du plafond humain sur la triple annotation.
+   Le prix est un rappel des erreurs plus faible : un code faux sur deux passe encore.
+2. **Fiches :** `passage_full` au seuil de 0,65, en mode `json`. Le gain est modeste
+   (environ +4 points de rappel, −2 points de rejets à tort) et ne coûte pas de temps.
+   Il est à confirmer par une seconde graine ou un second tirage de paires avant la mise en
+   production.
+3. **Abandonner `tool_verdict` et `second_pass`** sur ce modèle.
+4. **Prochain chantier : les erreurs que le modèle laisse passer.** Il accepte 73 % des codes
+   AUTO que tous les annotateurs rejettent. Les fiches ne suffisent pas ; il faut regarder du
+   côté des instructions, par exemple exiger de nommer un concurrent sérieux avant
+   d'accepter.
 
 ## 1. Ce qui a été construit
 
@@ -47,7 +147,7 @@ Couverture des fiches (rappel, partie mise de côté, 1 970 paires) :
 - sur les erreurs, la première fiche cite le code humain dans 50 % des cas (74 % parmi les
   trois premières), contre 2 % pour une fiche tirée au hasard.
 
-## 2. Modes de rendu des notices (run complet, 300 paires)
+## 2. Modes de rendu des notices — `qwen3-6-35b-moe` (run complet, 300 paires)
 
 Échantillon : 100 paires par strate.
 - `serre` : écart entre les deux scores inférieur à 20 points dans le run de référence ;
@@ -81,7 +181,7 @@ Deux mesures internes :
 avec un peu moins de rejets à tort. `second_pass` aide à détecter les erreurs franches,
 mais ne fait pas mieux sur les cas serrés. Les deux ne s'excluent pas.
 
-## 3. Fiches de consignes (grille partielle)
+## 3. Fiches de consignes — `qwen3-6-35b-moe` (grille partielle)
 
 Le run a été interrompu par une dégradation de l'endpoint LLM partagé : les timeouts
 et abandons se multipliaient. Chaque variante à fiches a jugé environ 90 des 300 paires,
@@ -117,7 +217,7 @@ Lecture :
 partiel et avec 4 variantes « fait foi » à côté. À confirmer sur le run complet avant toute
 adoption.
 
-## 4. Triple annotation : vérité terrain multiple et cas litigieux
+## 4. Triple annotation — `qwen3-6-35b-moe` (partiel) : vérité terrain multiple et cas litigieux
 
 **Source.** Lors de la campagne de triple annotation NAF 2025 (décembre 2024 – janvier 2025,
 600 tâches, 3 annotateurs), chaque annotateur a aussi répondu à « le code NAF 2008 de
@@ -197,39 +297,23 @@ apparié). La sévérité du modèle sur les libellés difficiles ne vient pas d
 consignes. La variante neutre, la plus prometteuse sur la grille, n'a pas été passée sur
 cette vérité terrain : c'est la prochaine à lancer.
 
-## 5. Suites proposées
+## 5. Relancer
 
-1. **Terminer les deux runs** (reprenables, voir ci-dessous) avant de décider. Priorité à
-   `passage_full_neutral` et `fiche_full`, les deux seules variantes à fiches positives.
-2. **Variante à ajouter : `fiche_full_neutral`** (index par fiche, présentation neutre),
-   qui combine les deux réglages favorables. Ajouter aussi un **placebo** : une fiche tirée
-   au hasard, présentée pareil. Il dira si l'effet vient du contenu ou du simple ajout
-   de texte.
-3. **Sévérité sur les libellés FASTTEXT.** C'est le principal écart avec les annotateurs.
-   Piste : relire les rejets de codes unanimement validés (`results.parquet` du run de triple
-   annotation, local), pour voir s'il s'agit de libellés vagues où l'humain accepte un code
-   plausible alors que le modèle exige une correspondance stricte. Les instructions du
-   vérificateur pourraient alors dire ce qui suffit pour accepter un code.
-4. **Adopter `tool_verdict`** : c'est un gain de coût qui ne dépend pas des fiches.
-5. Le bruit d'environ 10 % limite ce que 300 paires permettent de voir. Pour départager deux
-   variantes proches, mieux vaut **répéter les appels** (2 ou 3 tirages par paire, vote) que
-   d'agrandir l'échantillon.
-
-## Reprendre les runs
+Les sorties sont dans `data/eval/verifier_variants_naf2008/<commit>/<modèle>/` et
+`data/eval/verifier_triple_annotation_naf2008/<commit>/<modèle>/` (local, ignoré par git).
+Elles comprennent `review.parquet`, avec les paires dont une fiche change le verdict, pour
+relecture.
 
 ```bash
-# Grille des fiches (le dossier du run est celui du commit de lancement)
+# Grille complète sur les 300 paires (copier d'abord sample.parquet d'un run précédent
+# dans le nouveau dossier pour garder les mêmes paires, puis --resume)
 NOMENCLATURE=naf2008 uv run -m src.evaluation.compare_verifier_variants run \
-  --variants json,passage_full,passage_ctx,fiche_full,passage_full_neutral,second_pass+passage_full \
-  --import-run data/eval/verifier_variants_naf2008/v0.0.1-81-gf54d06b/qwen3-6-35b-moe \
-  --concurrency 6
-# Triple annotation, dans le même dossier
+  --variants modes,fiches --resume --concurrency 8
+# Triple annotation, 600 tâches
 NOMENCLATURE=naf2008 uv run -m src.evaluation.verifier_triple_annotation run \
-  --variants json,second_pass,passage_full,passage_ctx,passage_full_neutral \
-  --n-unanimous-ok 180 --resume \
-  --run-dir data/eval/verifier_triple_annotation_naf2008/v0.0.1-81-gf54d06b/qwen3-6-35b-moe \
-  --concurrency 6
+  --variants json,json_rep,tool_verdict,second_pass,passage_full,passage_full_neutral,fiche_full_neutral,placebo_neutral \
+  --concurrency 5
 ```
 
-L'endpoint partagé sature au-delà d'une concurrence totale d'environ 13 : au-delà, les
-timeouts font abandonner des paires. Ces paires sont reprises par `--resume`.
+Avec `qwen4-35b-moe`, les deux runs complets ont pris environ 1 h en parallèle
+(environ 7 200 appels, concurrence totale de 13, aucun abandon).
