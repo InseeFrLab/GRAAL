@@ -6,6 +6,20 @@ soumis au secret statistique. Les sorties détaillées restent en local, sous `d
 
 ## En bref
 
+> **Mise à jour du 4 décembre au soir (section 00).**
+> - Le gain des fiches **ne se confirme pas** sur un second tirage disjoint de 300 paires :
+>   11 corrigés pour 11 cassés, soit autant que le bruit. Pas de fiches en production sous
+>   cette forme.
+> - Près de la moitié des erreurs que le modèle laisse passer sont des codes dont il doute
+>   lui-même, mais que la règle du bénéfice du doute lui fait accepter. Environ un tiers des
+>   autres sont des étiquettes humaines discutables ou fausses.
+> - Une règle de décision plus stricte rattrape ces doutes sur la grille. Sur la triple
+>   annotation, elle casse 39 verdicts pour 3 corrigés. C'est un réglage pour la relecture,
+>   pas pour l'acceptation ; pour ce tri, le score continu fait mieux.
+>
+> Les points 2 et 4 ci-dessous et la recommandation de la section 0 sont remplacés par
+> ceux de la section 00.
+
 Deux campagnes :
 - **3 décembre, `qwen3-6-35b-moe`** : modes complets, fiches et triple annotation
   partiels. Le modèle a ensuite été retiré de l'endpoint (sections 2 à 4).
@@ -47,6 +61,128 @@ Sur `qwen4-35b-moe` :
    malgré la sortie structurée, et le vérificateur par défaut plantait (`MaxTurnsExceeded`).
    `tool_choice="none"` en modes `json` et `second_pass` rétablit le comportement attendu
    (commit c498064).
+
+## 00. Confirmation, diagnostic des erreurs, règle de décision (4 décembre, soir)
+
+Tout est sur `qwen4-35b-moe`. Le second tirage est fait de 300 paires disjointes du premier
+(`--exclude-sample`), avec les mêmes strates et les mêmes poids.
+
+### Le gain des fiches ne se confirme pas
+
+| Tirage | Variante | Rappel des erreurs | Rejets à tort | Corrigés | Cassés |
+|---|---|---|---|---|---|
+| 1 | json | 40,3 % | 8,3 % | — | — |
+| 1 | passage_full | 46,1 % | 6,0 % | 18 | 9 |
+| 2 | json | 36,5 % | 4,0 % | — | — |
+| 2 | json_rep (bruit) | 42,6 % | 6,2 % | 11 | 6 |
+| 2 | placebo_neutral | 37,4 % | 4,8 % | 6 | 6 |
+| 2 | passage_full | 38,3 % | 5,0 % | 11 | 11 |
+| 2 | passage_full, seuil 0,65 | 37,2 % | 5,0 % | 9 | 10 |
+
+Sur les 600 paires des deux tirages, `passage_full` fait 29 corrigés pour 20 cassés. Le
+simple rejeu du même prompt (`json_rep`) fait 20 contre 12. **L'effet des fiches, telles
+qu'elles sont présentées, ne se distingue pas du bruit.** Le seuil de 0,65, qui nettoyait
+les cassés sur le premier tirage, ne le fait plus sur le second. Il ne faut pas mettre les
+fiches en production sous cette forme.
+
+### Ce que le modèle laisse passer (71 erreurs acceptées par `json`, tirage 1)
+
+**Famille A (39 cas) : le modèle doute mais accepte.**
+- Ses propres scores désavouent le code : score médian du code jugé 55, alternative en
+  avance de 7 points en médiane.
+- Il accepte quand même, parce que la règle lui accorde le bénéfice du doute : il ne rejette
+  que si l'alternative l'emporte de 20 points ou si le code tombe sous 40.
+- Dans 6 cas, l'explication dit « je vérifie les notices » alors qu'aucun outil n'est
+  disponible en mode `json`. Cette consigne périmée est à retirer.
+
+**Famille B (32 cas) : le modèle est sûr de lui** (score médian 88). Relecture une à une :
+
+| Qui a raison ? | Cas |
+|---|---|
+| Le modèle (l'étiquette humaine contredit une fiche ou la nomenclature) | 11 |
+| L'humain, par convention de codage | 4 |
+| Discutable | 17 |
+
+Exemples du premier groupe : un psychologue à visée thérapeutique (8690F selon la fiche),
+de la vente en ligne d'un produit précisé (4791B), du flocage d'isolation, une artiste
+plasticienne.
+
+**Les fiches sont là mais ne sont pas suivies.**
+- Une fiche est montrée pour 59 des 71 erreurs, et elle cite le code humain dans 31 cas.
+- `passage_full` n'en corrige pourtant que 14 : 12 en famille A, 2 en famille B.
+- En famille B, la fiche cite le code humain 14 fois, pour 1 seule correction.
+
+**Le score continu trie mieux que le verdict.**
+- Sur la grille, ordonner les paires par le risque tiré des scores (score du code,
+  avance de l'alternative) donne une AUC d'environ 0,80.
+- Le verdict binaire ne donne que 0,66 à 0,70.
+- Sur la triple annotation, l'écart est faible : 0,56 à 0,61.
+
+### Règle de décision plus stricte : un compromis, pas un gain
+
+- `strict10` : le code est rejeté dès que l'alternative l'emporte de 10 points.
+- `strict0` : il est rejeté dès qu'elle fait au moins aussi bien.
+- Dans les deux variantes, la consigne retire le bénéfice du doute ; le schéma de sortie
+  change avec elle. Avec la règle par défaut, le prompt est identique octet pour octet
+  (commit 908ef7e).
+
+| Tirage | Variante | Rappel des erreurs | Rejets à tort | Corrigés | Cassés |
+|---|---|---|---|---|---|
+| 1 | json | 40,3 % | 8,3 % | — | — |
+| 1 | strict10 | 57,9 % | 13,9 % | 21 | 12 |
+| 1 | strict0 | 64,4 % | 15,3 % | 30 | 14 |
+| 1 | passage_full_strict10 | 56,3 % | 9,3 % | 29 | 15 |
+| 2 | json | 36,5 % | 4,0 % | — | — |
+| 2 | strict10 | 51,0 % | 14,6 % | 20 | 24 |
+| 2 | strict0 | 56,9 % | 16,3 % | 24 | 23 |
+| 2 | passage_full_strict10 | 49,5 % | 11,3 % | 22 | 21 |
+
+**Effet sur la grille**
+- Ce qui est corrigé, ce sont des erreurs de famille A : `strict10` en reprend 19 sur 39,
+  contre 2 sur 32 en famille B.
+- Ce qui est cassé, ce sont des codes justes sur des libellés à plusieurs activités
+  (SCI immobilières, conseil et informatique), c'est-à-dire des cas tranchés par convention.
+- Le rappel gagne 15 points et les rejets à tort augmentent d'environ 10 points.
+- C'est le point de fonctionnement de qwen3-6 en `json`, pour un appel 10 fois plus rapide.
+
+**Triple annotation (600 tâches)**
+
+| Variante | Accord majorité | Accord modèle-annotateur | Codes FASTTEXT : accord majorité | Corrigés | Cassés |
+|---|---|---|---|---|---|
+| json | 85,5 % | 81,5 % | 73,2 % | — | — |
+| json_rep (bruit) | 85,1 % | 81,4 % | 72,2 % | 8 | 10 |
+| passage_full | 86,0 % | 81,9 % | 70,6 % | 21 | 18 |
+| strict10 | 79,3 % | 76,2 % | 60,3 % | 3 | 39 |
+| strict0 | 76,8 % | 74,1 % | 53,1 % | 3 | 53 |
+| passage_full_strict10 | 82,4 % | 78,9 % | 64,4 % | 19 | 38 |
+
+Sur un flux proche de la production, où 78 % des codes sont validés par tous les
+annotateurs, la règle stricte coûte cher :
+- les codes validés à l'unanimité ne sont plus acceptés qu'à 83,5 % (90,4 % avec `json`) ;
+- elle rattrape 1 seul des 12 codes rejetés par tous les annotateurs ;
+- ses pertes portent surtout sur les codes FASTTEXT.
+
+Ce qu'elle gagne sur la grille vient de ce que la grille surreprésente les erreurs.
+
+### Recommandation mise à jour
+
+1. **Garder `qwen4-35b-moe` en `json` avec la règle par défaut** comme vérificateur
+   d'acceptation. Retirer de ses consignes la mention des notices, puisque le mode `json`
+   n'a pas d'outil.
+2. **Pas de fiches en production telles qu'elles sont.** Le modèle les lit (il les cite)
+   mais ne les suit pas quand elles contredisent son intuition. Une piste serait de les
+   présenter comme une règle qui s'impose, et non comme un contexte. Une autre serait de ne
+   les injecter que si elles citent le code jugé ou l'alternative. Toute nouvelle version
+   doit passer sur les deux tirages et contre le placebo.
+3. **La règle stricte est un choix d'usage, pas un réglage à adopter.** Elle n'a de sens que
+   pour signaler des codes à relire, quand on accepte environ 15 % de relectures inutiles.
+   Pour ce tri, mieux vaut utiliser le score continu (AUC d'environ 0,80 sur la grille) avec
+   un seuil choisi selon la capacité de relecture.
+4. **Famille B : travailler la vérité terrain plutôt que le modèle.** Environ un tiers des
+   erreurs que le modèle accepte avec assurance sont des étiquettes discutables ou fausses
+   au regard des fiches. Elles faussent le rappel mesuré. Il faut les faire arbitrer, et
+   écrire les conventions de codage qui manquent : multi-activité, vente en ligne,
+   professions de santé.
 
 ## 0. Résultats sur `qwen4-35b-moe` (4 décembre, runs complets)
 
@@ -313,6 +449,14 @@ NOMENCLATURE=naf2008 uv run -m src.evaluation.compare_verifier_variants run \
 NOMENCLATURE=naf2008 uv run -m src.evaluation.verifier_triple_annotation run \
   --variants json,json_rep,tool_verdict,second_pass,passage_full,passage_full_neutral,fiche_full_neutral,placebo_neutral \
   --concurrency 5
+```
+
+Second tirage disjoint et règle de décision :
+
+```bash
+NOMENCLATURE=naf2008 uv run -m src.evaluation.compare_verifier_variants run \
+  --variants regle --exclude-sample <dossier du tirage 1>/sample.parquet \
+  --output data/eval/verifier_variants_naf2008/tirage2 --concurrency 8
 ```
 
 Avec `qwen4-35b-moe`, les deux runs complets ont pris environ 1 h en parallèle
