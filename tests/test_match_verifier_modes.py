@@ -191,3 +191,18 @@ def test_build_sample_excludes_previous_draw(monkeypatch):
     assert len(second.join(first.select(key), on=key, how="semi")) == 0
     # Poids rapportés à la strate entière (10 paires par strate, 2 tirées).
     assert set(second["weight"]) == {5.0}
+
+
+def test_assessment_model_default_is_unchanged_and_strict_differs():
+    from src.agents.closers.match_verifier import (
+        ALTERNATIVE_WINS_MARGIN,
+        INCOMPATIBLE_BELOW,
+        assessment_model,
+    )
+
+    assert assessment_model(ALTERNATIVE_WINS_MARGIN, INCOMPATIBLE_BELOW) is MatchAssessment
+    strict = assessment_model(0, INCOMPATIBLE_BELOW).model_json_schema()
+    base = MatchAssessment.model_json_schema()
+    assert list(strict["properties"]) == list(base["properties"])
+    assert strict["properties"]["is_match"] != base["properties"]["is_match"]
+    assert "au moins aussi bien" in strict["properties"]["is_match"]["description"]

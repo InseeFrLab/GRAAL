@@ -132,6 +132,17 @@ class VariantSpec:
     # > 0 : même prompt rejoué à dessein (mesure du bruit d'un run à l'autre) ; n'est
     # pas partagé avec la variante dont il reprend le prompt.
     replicate: int = 0
+    # règle de décision dite au modèle (cf. MatchVerifier) ; None : celle par défaut
+    margin: int | None = None
+    incompatible_below: int | None = None
+
+    def verifier_kwargs(self) -> dict:
+        out = {}
+        if self.margin is not None:
+            out["margin"] = self.margin
+        if self.incompatible_below is not None:
+            out["incompatible_below"] = self.incompatible_below
+        return out
 
 
 _PASSAGE_FULL = GuidelineConfig(unit="passage", content="full", min_score=RUN_MIN_SCORE)
@@ -162,6 +173,11 @@ VARIANTS: dict[str, VariantSpec] = {
     "placebo_neutral": VariantSpec(
         "json", replace(_PASSAGE_FULL, unit="fiche", framing="neutral", placebo=True)
     ),
+    # règle de décision sans bénéfice du doute : rejet si l'alternative dépasse le code
+    # jugé de 10 points (au lieu de 20), ou fait au moins aussi bien
+    "strict10": VariantSpec("json", margin=10),
+    "strict0": VariantSpec("json", margin=0),
+    "passage_full_strict10": VariantSpec("json", _PASSAGE_FULL, margin=10),
     # avec les modes qui lisent d'autres notices
     "second_pass+passage_full": VariantSpec("second_pass", _PASSAGE_FULL),
     "tool_verdict+passage_full": VariantSpec("tool_verdict", _PASSAGE_FULL),
@@ -169,6 +185,7 @@ VARIANTS: dict[str, VariantSpec] = {
 GROUPS = {
     "modes": [*VERIFIER_MODES, "json_rep"],
     "fiches": ["json", *(name for name, spec in VARIANTS.items() if spec.guideline)],
+    "regle": ["json", "json_rep", "strict10", "strict0", "passage_full", "passage_full_strict10"],
 }
 
 
@@ -243,6 +260,19 @@ def build_sample(
     return pl.concat(parts)
 
 
+def _verifier_fingerprint(verifier: MatchVerifier) -> str:
+    """Instructions et schéma de sortie : deux vérificateurs au même message utilisateur
+    mais à la règle de décision différente ne font pas le même appel."""
+    cached = getattr(verifier, "_fingerprint", None)
+    if cached is None:
+        text = verifier.get_instructions() + json.dumps(
+            verifier.get_output_type().model_json_schema(), sort_keys=True
+        )
+        cached = hashlib.sha256(text.encode()).hexdigest()[:16]
+        verifier._fingerprint = cached
+    return cached
+
+
 def prompt_hash(verifier: MatchVerifier, row: dict) -> str:
     """Empreinte du prompt qu'un vérificateur en mode `json` enverrait pour cette
     paire, consignes comprises : deux variantes de même empreinte font le même appel."""
@@ -253,7 +283,7 @@ def prompt_hash(verifier: MatchVerifier, row: dict) -> str:
         else None
     )
     prompt = verifier.build_prompt(inp, guideline=guideline)
-    salt = f"|replicate={getattr(verifier, 'replicate', 0)}"
+    salt = f"|replicate={getattr(verifier, 'replicate', 0)}|{_verifier_fingerprint(verifier)}"
     return hashlib.sha256((prompt + salt).encode()).hexdigest()[:16]
 
 
@@ -947,7 +977,9 @@ def main() -> None:
         provider = None
         if spec.guideline is not None:
             provider = base_provider.with_config(**spec.guideline.__dict__)
-        verifiers[variant] = MatchVerifier(graph, mode=spec.mode, guidelines=provider)
+        verifiers[variant] = MatchVerifier(
+            graph, mode=spec.mode, guidelines=provider, **spec.verifier_kwargs()
+        )
         verifiers[variant].replicate = spec.replicate
     asyncio.run(run_variants(sample, verifiers, run_dir, args.concurrency, resume, args.seed))
     report(run_dir, variants, args.fiches)

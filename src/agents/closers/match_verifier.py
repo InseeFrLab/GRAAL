@@ -43,11 +43,12 @@ import asyncio
 import logging
 import math
 import os
+import functools
 import re
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, create_model
 
 from agents import FunctionTool, OpenAIChatCompletionsModel, Runner, StopAtTools
 from agents.model_settings import ModelSettings
@@ -178,6 +179,21 @@ class _LogprobCapturingModel(OpenAIChatCompletionsModel):
         return response
 
 
+def _is_match_description(margin: int, incompatible_below: int) -> str:
+    if margin <= 0:
+        wins = "l'alternative fait au moins aussi bien (alternative_score ≥ match_score)"
+    else:
+        wins = (
+            "l'alternative fait nettement mieux (alternative_score dépasse match_score "
+            f"d'au moins {margin} points)"
+        )
+    return (
+        "true si le code jugé reste un codage acceptable de "
+        f"{NOMENCLATURE.item_this}, "
+        f"false s'il est incompatible (match_score < {incompatible_below}) ou si {wins}."
+    )
+
+
 class MatchAssessment(BaseModel):
     """Exactement ce que le modèle génère — rien d'autre n'a sa place ici.
 
@@ -229,11 +245,7 @@ class MatchAssessment(BaseModel):
         le=100,
     )
     is_match: bool = Field(
-        description="true si le code jugé reste un codage acceptable de "
-        f"{NOMENCLATURE.item_this}, "
-        f"false s'il est incompatible (match_score < {INCOMPATIBLE_BELOW}) ou si "
-        f"l'alternative fait nettement mieux (alternative_score dépasse match_score d'au "
-        f"moins {ALTERNATIVE_WINS_MARGIN} points)."
+        description=_is_match_description(ALTERNATIVE_WINS_MARGIN, INCOMPATIBLE_BELOW)
     )
     is_match_score: int = Field(
         description="Netteté de ce verdict, en pourcentage : 100 quand l'un des deux codes "
@@ -242,6 +254,21 @@ class MatchAssessment(BaseModel):
         "qui le gouverne, pas ton assurance générale.",
         ge=0,
         le=100,
+    )
+
+
+@functools.cache
+def assessment_model(margin: int, incompatible_below: int) -> type[MatchAssessment]:
+    """Le schéma de sortie pour une règle de décision donnée : MatchAssessment
+    lui-même pour la règle par défaut (prompt inchangé), sinon une copie dont seule la
+    description de `is_match` change, pour que schéma et instructions disent la même
+    règle."""
+    if (margin, incompatible_below) == (ALTERNATIVE_WINS_MARGIN, INCOMPATIBLE_BELOW):
+        return MatchAssessment
+    return create_model(
+        "MatchAssessment",
+        __base__=MatchAssessment,
+        is_match=(bool, Field(description=_is_match_description(margin, incompatible_below))),
     )
 
 
@@ -378,6 +405,8 @@ class MatchVerifier(BaseAgent):
         summary_max_level: int | None = None,
         mode: VerifierMode = "json",
         guidelines: "GuidelineProvider | None" = None,
+        margin: int = ALTERNATIVE_WINS_MARGIN,
+        incompatible_below: int = INCOMPATIBLE_BELOW,
     ):
         if mode not in VERIFIER_MODES:
             raise ValueError(f"mode inconnu : {mode!r} (attendu : {', '.join(VERIFIER_MODES)})")
@@ -387,6 +416,15 @@ class MatchVerifier(BaseAgent):
         # Consignes SIRENE à montrer avec la notice (cf. src.guidelines.index) ; sans
         # elles, le prompt est inchangé au caractère près.
         self.guidelines = guidelines
+        # Règle de décision dite au modèle (instructions et schéma). Par défaut, le
+        # bénéfice du doute (cf. ALTERNATIVE_WINS_MARGIN) ; une règle plus stricte ne
+        # sert qu'à l'évaluer, et seulement en sortie structurée.
+        if (margin, incompatible_below) != (ALTERNATIVE_WINS_MARGIN, INCOMPATIBLE_BELOW) and (
+            mode == "tool_verdict"
+        ):
+            raise ValueError("règle de décision non standard : modes json et second_pass seulement")
+        self.margin = margin
+        self.incompatible_below = incompatible_below
         # Le résumé est lu dans Neo4j à la construction, pas dans le fichier texte de
         # build_nace_summary.py comme SummaryAgenticClassifier : le vérificateur a de
         # toute façon besoin de la base (c'est elle qui lui donne les notices), et un
@@ -535,10 +573,7 @@ class MatchVerifier(BaseAgent):
           concurrent que tu aies trouvé. Cherche vraiment ce concurrent : propose-le à
           chaque fois, même quand le code jugé est manifestement bon, pour être sûr
           qu'aucun autre code ne correspond mieux.
-        - Le code jugé garde le bénéfice du doute : tu ne le rejettes que si sa notice
-          le rend incompatible avec {NOMENCLATURE.item_the} (match_score < {INCOMPATIBLE_BELOW}) ou
-          si l'alternative le dépasse d'au moins {ALTERNATIVE_WINS_MARGIN} points. À
-          scores voisins, `is_match` reste true.
+{self._decision_rule()}
 
         Raisonne avant de répondre, mais brièvement : {MAX_REASONING_WORDS} mots de
         réflexion au maximum, le temps de repérer les candidats, d'en lire les notices
@@ -554,8 +589,23 @@ class MatchVerifier(BaseAgent):
             else ""
         )
 
+    def _decision_rule(self) -> str:
+        if (self.margin, self.incompatible_below) == (ALTERNATIVE_WINS_MARGIN, INCOMPATIBLE_BELOW):
+            return f"""        - Le code jugé garde le bénéfice du doute : tu ne le rejettes que si sa notice
+          le rend incompatible avec {NOMENCLATURE.item_the} (match_score < {INCOMPATIBLE_BELOW}) ou
+          si l'alternative le dépasse d'au moins {ALTERNATIVE_WINS_MARGIN} points. À
+          scores voisins, `is_match` reste true."""
+        if self.margin <= 0:
+            wins = "si l'alternative fait au moins aussi bien que lui"
+        else:
+            wins = f"si l'alternative le dépasse d'au moins {self.margin} points"
+        return f"""        - Le code jugé n'a pas le bénéfice du doute : tu le rejettes si sa notice le
+          rend incompatible avec {NOMENCLATURE.item_the} (match_score < {self.incompatible_below}) ou
+          {wins}. Un code seulement plausible, quand un autre décrit mieux
+          l'activité, n'est pas un codage acceptable."""
+
     def get_output_type(self):
-        return MatchAssessment
+        return assessment_model(self.margin, self.incompatible_below)
 
     def wrap_output(self, model_output, result) -> MatchVerificationResult:
         return MatchVerificationResult(
