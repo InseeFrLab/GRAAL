@@ -501,6 +501,22 @@ async def main() -> int:
     parser.add_argument(
         "--no-search", action="store_true", help="ablation : sans l'outil search_notices"
     )
+    parser.add_argument(
+        "--search-mode",
+        choices=["always", "doubt"],
+        default="always",
+        help="chercher avant chaque conclusion, ou seulement en cas de doute",
+    )
+    parser.add_argument("--search-limit", type=int, default=12, help="codes par recherche")
+    parser.add_argument(
+        "--max-turns",
+        type=int,
+        default=None,
+        help="budget de tours de l'exploration (défaut : MAX_TURNS du .env)",
+    )
+    parser.add_argument(
+        "--search-context", type=int, default=90, help="caractères d'extrait autour du mot"
+    )
     parser.add_argument("--out", default=None)
     parser.add_argument(
         "--retry-failed",
@@ -510,6 +526,11 @@ async def main() -> int:
         "les autres lignes sont gardées et les métriques recalculées sur l'ensemble",
     )
     args = parser.parse_args()
+    if args.max_turns:
+        # Lu à chaque appel par BaseAgent.get_max_turns ; le .env est déjà chargé (avec
+        # override) à l'import de base_agent, d'où l'affectation ici plutôt qu'en
+        # variable d'environnement du shell.
+        os.environ["MAX_TURNS"] = str(args.max_turns)
 
     if args.retry_failed:
         out_dir = args.retry_failed
@@ -540,6 +561,9 @@ async def main() -> int:
         summary_path=ensure_summary(args.summary, args.rebuild_summary),
         thinking=args.thinking,
         search=not args.no_search,
+        search_mode=args.search_mode,
+        search_limit=args.search_limit,
+        search_context=args.search_context,
     )
     verifier = MatchVerifier(graph) if args.verify else None
 
@@ -582,6 +606,14 @@ async def main() -> int:
         thinking=args.thinking,
         seed=args.seed,
         retried=len(texts) if args.retry_failed else None,
+        search_config=None
+        if args.no_search
+        else {
+            "mode": args.search_mode,
+            "limit": args.search_limit,
+            "context": args.search_context,
+        },
+        max_turns=int(os.environ.get("MAX_TURNS", 0)) or None,
         model=os.environ.get("GENERATION_MODEL"),
     )
     with open(os.path.join(out_dir, "metrics.json"), "w", encoding="utf-8") as f:

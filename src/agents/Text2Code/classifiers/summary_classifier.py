@@ -56,12 +56,23 @@ class SummaryAgenticClassifier(BaseAgent):
         summary_path: str = DEFAULT_SUMMARY_PATH,
         thinking: bool = False,
         search: bool = True,
+        search_mode: str = "always",
+        search_limit: int = 12,
+        search_context: int = 90,
     ):
         with open(summary_path, "r", encoding="utf-8") as f:
             self.summary = f.read()
         # Recherche plein texte dans les notices (cf. make_search_tool). Lu par
         # get_tools et get_instructions, appelés dans BaseAgent.__init__ : à poser avant.
+        # search_mode : "always" (chercher avant chaque conclusion) ou "doubt" (seulement
+        # si la notice du premier choix ne cite pas l'activité elle-même) ;
+        # search_limit / search_context : taille de la sortie (cf. make_search_tool).
+        if search_mode not in ("always", "doubt"):
+            raise ValueError(f"search_mode inconnu : {search_mode!r}")
         self.search = search
+        self.search_mode = search_mode
+        self.search_limit = search_limit
+        self.search_context = search_context
         super().__init__(graph)
         # Exploration : sans output_type (cf. docstring du module : un response_format
         # interdirait tout appel d'outil côté backend). Au moins un appel d'outil est
@@ -107,7 +118,11 @@ class SummaryAgenticClassifier(BaseAgent):
 
     def get_tools(self):
         tools = self.graph.get_tools()
-        return tools + self.graph.get_search_tools() if self.search else tools
+        if not self.search:
+            return tools
+        return tools + self.graph.get_search_tools(
+            limit=self.search_limit, context=self.search_context
+        )
 
     def get_instructions(self) -> str:
         tool_names = "get_code_information, get_children, get_descendants, get_siblings, get_parent"
@@ -122,9 +137,21 @@ class SummaryAgenticClassifier(BaseAgent):
             # la notice d'un code qui cite l'activité ») corrigeait autant d'erreurs
             # qu'elle en créait — un mot courant (« nettoyage ») cité par une notice
             # voisine (81.10Y) suffisait à quitter un premier choix juste (81.21Y).
-            search_rule = """
+            when = (
+                """
 
-        Avant de conclure, ayez d'abord un premier choix, puis cherchez (search_notices)
+        Avant de conclure, ayez d'abord un premier choix, puis cherchez (search_notices)"""
+                if self.search_mode == "always"
+                else """
+
+        Ayez d'abord un premier choix et lisez sa notice. Si elle cite l'activité
+        elle-même (le métier, la technique, l'objet travaillé), concluez sans chercher.
+        Sinon — elle n'en parle qu'en termes généraux, ou vous hésitez entre plusieurs
+        codes —, cherchez (search_notices)"""
+            )
+            search_rule = (
+                when
+                + """
         les deux ou trois mots les plus caractéristiques de l'activité — métier,
         technique, objet travaillé — sous forme de racines courtes, en un seul appel.
         Un code trouvé par la recherche est un candidat à comparer, pas une réponse :
@@ -136,6 +163,7 @@ class SummaryAgenticClassifier(BaseAgent):
           lisez sa notice et comparez-la à celle de votre premier choix : retenez celle
           qui décrit le plus précisément l'activité prise comme un tout, et dites dans
           votre justification pourquoi vous gardez ou changez de code."""
+            )
         return f"""
         Vous êtes un expert en classification {NOMENCLATURE.summary_name}.
 

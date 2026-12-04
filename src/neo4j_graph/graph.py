@@ -151,7 +151,7 @@ def make_notice_tools(graph):
     return [function_tool(get_notices)]
 
 
-def make_search_tool(graph):
+def make_search_tool(graph, limit: int = 12, context: int = 90):
     """Recherche plein texte dans les notices des codes terminaux.
 
     Les outils de `make_tools` partent d'un code : l'agent ne lit que les notices des
@@ -161,10 +161,13 @@ def make_search_tool(graph):
     complémentaire et alternative » —, l'agent ne l'ouvre jamais et conclut ailleurs
     (96.22Y, soins de beauté). Cet outil part du mot, pas du code. Batch, comme
     `get_notices` : plusieurs termes en un seul tour.
+
+    `limit` (codes renvoyés) et `context` (caractères d'extrait de part et d'autre du
+    mot) règlent la taille de la sortie.
     """
 
     def search_notices(terms: List[str]) -> Dict[str, Any]:
-        return graph.search_notices(terms)
+        return graph.search_notices(terms, limit=limit, context=context)
 
     search_notices.__doc__ = f"""
         Cherche des mots dans les notices de tous les codes terminaux {NOMENCLATURE.summary_name}
@@ -176,7 +179,7 @@ def make_search_tool(graph):
             terms: Mots ou racines à chercher (3 caractères au moins chacun).
 
         Returns:
-            Les codes terminaux qui citent ces termes (au plus 12), classés par pertinence :
+            Les codes terminaux qui citent ces termes (au plus {limit}), classés par pertinence :
             d'abord ceux qui citent plusieurs termes, et les termes rares plutôt que les
             mots courants. Pour chacun : code, nom, score, et ses citations (terme, section
             "intitulé", "comprend" ou "ne comprend pas", extrait de notice autour du mot).
@@ -232,9 +235,9 @@ class Graph:
         """
         return make_tools(self)
 
-    def get_search_tools(self):
+    def get_search_tools(self, limit: int = 12, context: int = 90):
         """La recherche plein texte dans les notices (cf. `make_search_tool`)."""
-        return make_search_tool(self)
+        return make_search_tool(self, limit=limit, context=context)
 
     def get_notice_tools(self):
         """Le seul outil des agents qui connaissent déjà la nomenclature (cf.
@@ -345,7 +348,7 @@ class Graph:
     # le délimite, « ne comprend pas » renvoie ailleurs (l'extrait dit où).
     _SECTION_WEIGHT = {"intitulé": 3.0, "comprend": 2.0, "ne comprend pas": 0.5}
 
-    def _find_term(self, needle: str) -> Dict[str, Tuple[float, Dict[str, str]]]:
+    def _find_term(self, needle: str, context: int = 90) -> Dict[str, Tuple[float, Dict[str, str]]]:
         """{code: (poids, citation)} des codes terminaux dont la notice cite `needle`
         (déjà replié), sur la section la plus forte. Un mot cité en début de mot pèse
         plus qu'une sous-chaîne (« pension » dans « suspension »)."""
@@ -358,7 +361,7 @@ class Graph:
                     continue
                 word_start = pos == 0 or not text[pos - 1].isalnum()
                 weight = self._SECTION_WEIGHT[label] * (1.0 if word_start else 0.6)
-                start, end = max(0, pos - 90), min(len(text), pos + len(needle) + 90)
+                start, end = max(0, pos - context), min(len(text), pos + len(needle) + context)
                 extract = " ".join(text[start:end].split())
                 found[node["CODE"]] = (
                     weight,
@@ -373,7 +376,9 @@ class Graph:
                 break
         return found
 
-    def search_notices(self, terms: List[str], limit: int = 12) -> Dict[str, Any]:
+    def search_notices(
+        self, terms: List[str], limit: int = 12, context: int = 90
+    ) -> Dict[str, Any]:
         """Codes terminaux dont la notice cite les termes, classés par pertinence.
 
         Score d'un code : somme, sur les termes qu'il cite, du poids de la citation
@@ -393,7 +398,7 @@ class Graph:
             if len(needle) < 3:
                 too_short.append(term)
                 continue
-            found = self._find_term(needle)
+            found = self._find_term(needle, context)
             if not found:
                 no_hit.append(term)
                 continue
