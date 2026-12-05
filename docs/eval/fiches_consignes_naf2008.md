@@ -6,6 +6,16 @@ soumis au secret statistique. Les sorties détaillées restent en local, sous `d
 
 ## En bref
 
+> **Mise à jour du 5 décembre (section 000) : le mode `explore` avec skills fonctionne.**
+> - Le modèle navigue dans les notices, cherche dans les consignes et charge des skills de
+>   codage tirés des fiches.
+> - Sur la triple annotation, il corrige 38 verdicts pour 15 cassés (bruit : 13 pour 14).
+>   Son accord avec la majorité passe de 84,9 % à 89,1 %, au-dessus de l'accord entre
+>   annotateurs.
+> - Sur la grille, les verdicts ne bougent pas au-delà du bruit, mais l'alternative
+>   proposée est nettement plus souvent la bonne.
+> - Les skills sont des brouillons, à faire valider.
+>
 > **Mise à jour du 4 décembre au soir (section 00).**
 > - Le gain des fiches **ne se confirme pas** sur un second tirage disjoint de 300 paires :
 >   11 corrigés pour 11 cassés, soit autant que le bruit. Pas de fiches en production sous
@@ -61,6 +71,114 @@ Sur `qwen4-35b-moe` :
    malgré la sortie structurée, et le vérificateur par défaut plantait (`MaxTurnsExceeded`).
    `tool_choice="none"` en modes `json` et `second_pass` rétablit le comportement attendu
    (commit c498064).
+
+## 000. Mode `explore` : navigation dans les notices, consignes et skills (5 décembre)
+
+Le MatchVerifier rend son verdict par un outil, après jusqu'à 7 tours de lecture
+(commit 2409363). Ses outils :
+
+| Outil | Rôle |
+|---|---|
+| `chercher_notices` | Recherche par mots, exclusions comprises, et par sens. |
+| `get_notices` | Lecture complète des notices. |
+| `codes_voisins` | Classe parente et sous-classes sœurs du code. |
+| `chercher_consignes` | Passages des fiches SIRENE (variantes `_fiches` et `_skills`). |
+| `charger_skill` | Méthode de codage d'un type de cas (variante `_skills`). |
+
+**Les 8 skills** ont été écrits à partir des fiches SIRENE.
+- Thèmes : activité principale ; immobilier et location ; commerce, intermédiaires et vente
+  en ligne ; santé et bien-être ; conseil, informatique et expertise ; sociétés, holdings et
+  professions libérales ; arts, spectacle et création ; services à la personne et bâtiment.
+- Chaque règle cite sa fiche ou sa notice.
+- Chaque skill finit par une section « Points à valider », qui relève les contradictions
+  entre fiches et notices.
+- **Ce sont des brouillons, à faire valider par un expert de la codification APE.**
+- Comme les fiches, ils sont internes : ils sont dans `data/guidelines/naf2008/skills/`,
+  hors dépôt.
+
+### Usage des outils (grille, 2 × 300 paires)
+
+- Le modèle lit dans toutes les lignes, avec 1,8 à 2,5 appels par ligne, le plus souvent en
+  un seul tour d'appels parallèles.
+- `get_notices` est appelé dans 64 à 98 % des lignes et `chercher_notices` dans 41 à 75 %.
+  `codes_voisins` n'est presque jamais utilisé (1 à 9 %).
+- Quand les consignes sont disponibles, il les cherche dans 79 à 103 % des lignes.
+- Il charge un skill dans 52 à 56 % des lignes, en tête `immobilier-location` et
+  `activite-principale`.
+- Durée : 7 à 9 s par ligne, contre 4 s en `json`.
+
+### Triple annotation (600 tâches) : le gain est net
+
+`json` et `json_rep` ont été relancés dans le même run.
+
+| Variante | Accord majorité | Accord modèle-annotateur | Codes FASTTEXT : accord majorité | Corrigés | Cassés |
+|---|---|---|---|---|---|
+| json | 84,9 % | 81,2 % | 71,6 % | — | — |
+| json_rep (bruit) | 84,8 % | 81,3 % | 71,6 % | 13 | 14 |
+| explore | 84,0 % | 80,3 % | 70,1 % | 17 | 22 |
+| explore_fiches | 87,3 % | 83,4 % | 73,7 % | 31 | 18 |
+| **explore_skills** | **89,1 %** | **84,6 %** | **78,4 %** | **38** | **15** |
+
+L'accord moyen entre deux annotateurs est de 83,9 %.
+
+- **Effet net.** `explore_skills` est le premier réglage à dépasser nettement le bruit :
+  38 verdicts corrigés pour 15 cassés, contre 13 pour 14 au rejeu. Le test de signe donne
+  p ≈ 0,002.
+- **Au niveau humain.** Le modèle est désormais plus souvent d'accord avec un annotateur
+  que deux annotateurs entre eux.
+- **D'où vient le gain.** Il porte surtout sur les rejets à tort : 35 des 38 corrections
+  sont des codes validés par les annotateurs, que `json` rejetait. Les codes validés à
+  l'unanimité sont acceptés à 93,8 %, contre 90,4 % en `json`.
+- **Codes que tous les annotateurs rejettent.** Le modèle en accepte moins : 7 sur 12,
+  contre 10 sur 12.
+- **Codes FASTTEXT.** L'accord avec la majorité gagne 7 points.
+- **Rôle des skills.** 26 corrections sur 38 surviennent après chargement d'un skill, dont
+  15 avec `services-personne-batiment`. Sur les 15 verdicts cassés, 4 surviennent après
+  `sante-bien-etre`.
+- **La navigation seule (`explore`) ne fait rien.** Ce sont les consignes, et plus encore
+  les skills, qui comptent.
+
+### Grille (2 × 300 paires, étiquette unique) : verdicts au niveau du bruit, meilleure alternative
+
+| Tirage | Variante | Rappel des erreurs | Rejets à tort | Alternative = code humain (erreurs détectées) | Corrigés / cassés |
+|---|---|---|---|---|---|
+| 1 | json | 40,3 % | 8,3 % | 43,7 % | — |
+| 1 | json_rep | 41,0 % | 6,6 % | 42,5 % | 9 / 6 |
+| 1 | explore_skills | 41,0 % | 6,4 % | 57,5 % | 15 / 11 |
+| 2 | json | 36,5 % | 4,0 % | 49,5 % | — |
+| 2 | json_rep | 42,6 % | 6,2 % | 50,6 % | 11 / 6 |
+| 2 | explore_skills | 37,6 % | 3,5 % | 66,5 % | 15 / 12 |
+
+- **Verdicts.** Ils ne bougent pas au-delà du bruit sur la grille. Les rejets à tort
+  baissent un peu, dans le même sens que sur la triple annotation.
+- **Rappel.** Il ne monte pas : les erreurs que le modèle accepte avec assurance (famille
+  B, en partie des étiquettes discutables) ne sont pas touchées.
+- **Alternative proposée.** Quand le modèle rejette, le code qu'il propose est plus souvent
+  le bon, de +10 à +23 points. En apparié, sur les erreurs rejetées à la fois par `json`
+  et par la variante, l'alternative devient juste ou fausse :
+
+  | Variante | Devient juste | Devient fausse |
+  |---|---|---|
+  | explore | 10 | 1 |
+  | explore_fiches | 7 | 1 |
+  | explore_skills | 9 | 3 |
+  | json_rep (bruit) | 1 | 2 |
+
+### Recommandation
+
+1. **`explore_skills` est le meilleur vérificateur mesuré**, sur la vérité terrain la plus
+   solide. Il coûte environ 2 fois le temps de `json`.
+   - En production, il peut tourner seul.
+   - Il peut aussi ne reprendre que les cas où `json` hésite ou rejette : c'est là que le
+     gain se concentre (rejets à tort, alternative proposée).
+2. **Avant la production : faire valider les skills.** Chaque skill liste ses contradictions
+   entre fiches et notices. Le skill `sante-bien-etre` est celui qui casse le plus ;
+   c'est celui à relire en premier.
+3. **À mesurer ensuite :**
+   - le mode cascade ;
+   - un skill après relecture, contre sa version brouillon ;
+   - pour le flocage du bâtiment, sur lequel aucune fiche ne dit rien, l'effet d'une règle
+     ajoutée par un expert.
 
 ## 00. Confirmation, diagnostic des erreurs, règle de décision (4 décembre, soir)
 
