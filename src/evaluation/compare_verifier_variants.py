@@ -141,6 +141,11 @@ class VariantSpec:
     # vérificateur en cascade : `json`, puis `explore_skills` selon ce déclencheur
     # (cf. src.agents.closers.cascade) ; `mode` vaut alors "cascade"
     cascade: str | None = None
+    # second vérificateur de la cascade
+    slow: str = "explore_skills"
+    # jeu de skills : None, celui par défaut (ou --skills) ; sinon un suffixe de dossier
+    # (« v2 » : data/guidelines/<nomenclature>/skills_v2), pour comparer deux jeux
+    skills_set: str | None = None
 
     def verifier_kwargs(self) -> dict:
         out = {}
@@ -196,6 +201,12 @@ VARIANTS: dict[str, VariantSpec] = {
     # appel depuis les checkpoints des deux (sous-commande `cascade`)
     "cascade_rejet": VariantSpec("cascade", cascade="rejet"),
     "cascade_serre": VariantSpec("cascade", cascade="serre"),
+    # jeu de skills élargi (8 + 6 ciblés sur les reprises sans skill), à comparer au
+    # jeu de 8 ; seul le dossier des skills change
+    "explore_skills_v2": VariantSpec(
+        "explore", explore_fiches=True, explore_skills=True, skills_set="v2"
+    ),
+    "cascade_rejet_v2": VariantSpec("cascade", cascade="rejet", slow="explore_skills_v2"),
 }
 GROUPS = {
     "modes": [*(m for m in VERIFIER_MODES if m != "explore"), "json_rep"],
@@ -203,6 +214,14 @@ GROUPS = {
     "regle": ["json", "json_rep", "strict10", "strict0", "passage_full", "passage_full_strict10"],
     "explore": ["json", "json_rep", "explore", "explore_fiches", "explore_skills"],
     "cascade": ["json", "json_rep", "explore_skills", "cascade_rejet", "cascade_serre"],
+    "skills_v2": [
+        "json",
+        "json_rep",
+        "explore_skills",
+        "explore_skills_v2",
+        "cascade_rejet",
+        "cascade_rejet_v2",
+    ],
 }
 
 
@@ -215,7 +234,7 @@ class VerifierFactory:
         self.fiches_path = fiches_path
         self.skills_dir = skills_dir
         self._index = None
-        self._skills = None
+        self._skills = {}
         self._provider = None
 
     def index(self) -> GuidelineIndex:
@@ -223,12 +242,16 @@ class VerifierFactory:
             self._index = GuidelineIndex.load(self.fiches_path)
         return self._index
 
-    def skills(self):
-        if self._skills is None:
+    def skills(self, skills_set: str | None = None):
+        if skills_set not in self._skills:
             from src.agents.closers.explore import DEFAULT_SKILLS_DIR, SkillLibrary
 
-            self._skills = SkillLibrary.load(self.skills_dir or DEFAULT_SKILLS_DIR)
-        return self._skills
+            if skills_set is None:
+                directory = self.skills_dir or DEFAULT_SKILLS_DIR
+            else:
+                directory = f"{DEFAULT_SKILLS_DIR}_{skills_set}"
+            self._skills[skills_set] = SkillLibrary.load(directory)
+        return self._skills[skills_set]
 
     def provider(self, libelles: list[str]) -> GuidelineProvider:
         if self._provider is None:
@@ -242,7 +265,7 @@ class VerifierFactory:
             from src.agents.closers.cascade import CascadeVerifier
 
             verifier = CascadeVerifier(
-                self.build("json", libelles), self.build("explore_skills", libelles), spec.cascade
+                self.build("json", libelles), self.build(spec.slow, libelles), spec.cascade
             )
             verifier.replicate = spec.replicate
             return verifier
@@ -252,7 +275,7 @@ class VerifierFactory:
         if spec.explore_fiches:
             kwargs["fiche_index"] = self.index()
         if spec.explore_skills:
-            kwargs["skills"] = self.skills()
+            kwargs["skills"] = self.skills(spec.skills_set)
         verifier = MatchVerifier(self.graph, mode=spec.mode, **kwargs)
         verifier.replicate = spec.replicate
         return verifier
@@ -370,7 +393,8 @@ def replay_cascade(run_dir: str, variant: str) -> dict:
     `json`, plus celle d'`explore_skills` quand la ligne est reprise."""
     from src.agents.closers.cascade import should_escalate
 
-    trigger = VARIANTS[variant].cascade
+    spec = VARIANTS[variant]
+    trigger = spec.cascade
     if trigger is None:
         raise ValueError(f"{variant} n'est pas une variante en cascade")
 
@@ -382,7 +406,7 @@ def replay_cascade(run_dir: str, variant: str) -> dict:
                 rows[_row_key(row)] = row
         return rows
 
-    fast, slow = read("json"), read("explore_skills")
+    fast, slow = read("json"), read(spec.slow)
     out, escalated, missing = [], 0, 0
     for key, first in fast.items():
         if not should_escalate(
