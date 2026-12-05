@@ -14,7 +14,12 @@ soumis au secret statistique. Les sorties détaillées restent en local, sous `d
 >   annotateurs.
 > - Sur la grille, les verdicts ne bougent pas au-delà du bruit, mais l'alternative
 >   proposée est nettement plus souvent la bonne.
-> - Les skills sont des brouillons, à faire valider.
+> - **En cascade** (`json` partout, `explore_skills` seulement quand `json` rejette, soit
+>   13 à 20 % des lignes, +1 s par ligne en moyenne) : 91,3 % d'accord avec la majorité,
+>   35 verdicts corrigés pour 0 cassé. Les rejets à tort sont divisés par deux, au prix de
+>   6 à 8 points de rappel sur la grille.
+> - Les skills sont des brouillons, à faire valider. Ils sont sur
+>   `s3://projet-ape/guidelines/skills/naf2008/`.
 >
 > **Mise à jour du 4 décembre au soir (section 00).**
 > - Le gain des fiches **ne se confirme pas** sur un second tirage disjoint de 300 paires :
@@ -163,6 +168,62 @@ L'accord moyen entre deux annotateurs est de 83,9 %.
   | explore_fiches | 7 | 1 |
   | explore_skills | 9 | 3 |
   | json_rep (bruit) | 1 | 2 |
+
+### Cascade : `json` partout, `explore_skills` en reprise (5 décembre)
+
+`CascadeVerifier` (commit 8977abc) appelle `json`, puis passe la main à `explore_skills`
+selon l'un de deux déclencheurs :
+- `rejet` : `json` rejette le code ;
+- `serre` : `json` rejette, ou accepte avec moins de 20 points d'écart entre le code jugé
+  et l'alternative.
+
+Les chiffres ci-dessous sont rejoués sans appel à partir des verdicts `json` et
+`explore_skills` déjà calculés (sous-commande `cascade`). C'est exact, puisque `json` ne
+voit jamais la suite. La durée cumule les deux appels quand la ligne est reprise.
+
+**Triple annotation (600 tâches)**
+
+| Variante | Reprises | Durée | Accord majorité | Accord modèle-annotateur | Unanime ok acceptés | Unanime faux acceptés | FASTTEXT : accord majorité | Corrigés / cassés |
+|---|---|---|---|---|---|---|---|---|
+| json | — | 3,7 s | 84,9 % | 81,2 % | 90,4 % | 10 / 12 | 71,6 % | — |
+| json_rep (bruit) | — | 3,7 s | 84,8 % | 81,3 % | 90,4 % | 9 / 12 | 71,6 % | 13 / 14 |
+| explore_skills | 100 % | 6,8 s | 89,1 % | 84,6 % | 93,8 % | 7 / 12 | 78,4 % | 38 / 15 |
+| **cascade_rejet** | **13 %** | **4,7 s** | **91,3 %** | **86,5 %** | **96,8 %** | 10 / 12 | **84,5 %** | **35 / 0** |
+| cascade_serre | 34 % | 6,4 s | 90,0 % | 85,5 % | 94,9 % | 7 / 12 | 80,9 % | 38 / 10 |
+
+**Grille (2 × 300 paires, étiquette unique, métriques pondérées)**
+
+| Tirage | Variante | Reprises | Durée | Rappel des erreurs | Rejets à tort | Codes signalés | Précision des signalements |
+|---|---|---|---|---|---|---|---|
+| 1 | json | — | 4,3 s | 40,3 % | 8,3 % | 15,7 % | 59,4 % |
+| 1 | explore_skills | 100 % | 8,8 s | 41,0 % | 6,4 % | 14,4 % | 65,8 % |
+| 1 | cascade_rejet | 20 % | 6,2 s | 34,1 % | 4,3 % | 11,2 % | 70,3 % |
+| 1 | cascade_serre | 56 % | 9,8 s | 41,0 % | 6,4 % | 14,4 % | 65,8 % |
+| 2 | json | — | 3,5 s | 36,5 % | 4,0 % | 11,6 % | 74,0 % |
+| 2 | explore_skills | 100 % | 8,3 s | 37,6 % | 3,5 % | 11,6 % | 76,6 % |
+| 2 | cascade_rejet | 17 % | 5,0 s | 28,3 % | 1,9 % | 8,1 % | 82,3 % |
+| 2 | cascade_serre | 54 % | 8,7 s | 34,1 % | 3,5 % | 10,7 % | 74,9 % |
+
+**Lecture**
+
+- **`cascade_rejet` est un « second avis avant de signaler ».**
+  - Il ne peut que lever des rejets de `json`, jamais en créer.
+  - Sur la triple annotation, les 35 rejets qu'il lève vont tous vers des codes que la
+    majorité des annotateurs valide, sans aucun cassé. Il atteint 91,3 % d'accord avec la
+    majorité, pour 1 s de plus par ligne en moyenne.
+  - Sur la grille, il divise par deux les rejets à tort et rend les signalements plus
+    précis (70 % et 82 %, contre 59 % et 74 %).
+  - En contrepartie, il réaccepte une partie des erreurs que `json` attrapait : le rappel
+    perd 6 à 8 points.
+  - Une partie de ces « erreurs » de la grille sont des étiquettes discutables (famille B,
+    section 00). Seule une relecture dira combien.
+- **`cascade_serre` ne fait pas mieux que `explore_skills` seul.** Il reprend plus de la
+  moitié des lignes de la grille, si bien qu'il coûte autant, voire plus, pour des
+  résultats équivalents.
+- **Le choix dépend de l'usage :**
+  - limiter les relectures inutiles et suivre le jugement des annotateurs :
+    `cascade_rejet` ;
+  - attraper le plus d'erreurs possible : `explore_skills` seul (ou `cascade_serre`).
 
 ### Recommandation
 
