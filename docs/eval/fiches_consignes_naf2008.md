@@ -20,6 +20,9 @@ soumis au secret statistique. Les sorties détaillées restent en local, sous `d
 >   6 à 8 points de rappel sur la grille.
 > - Les skills sont des brouillons, à faire valider. Ils sont sur
 >   `s3://projet-ape/guidelines/skills/naf2008/`.
+> - Passer de 8 à 14 skills n'apporte pas de gain net : les 6 nouveaux améliorent les
+>   domaines visés (12 verdicts corrigés pour 4 cassés) mais dégradent les autres
+>   (9 pour 26). On garde les 8.
 >
 > **Mise à jour du 4 décembre au soir (section 00).**
 > - Le gain des fiches **ne se confirme pas** sur un second tirage disjoint de 300 paires :
@@ -224,6 +227,54 @@ voit jamais la suite. La durée cumule les deux appels quand la ligne est repris
   - limiter les relectures inutiles et suivre le jugement des annotateurs :
     `cascade_rejet` ;
   - attraper le plus d'erreurs possible : `explore_skills` seul (ou `cascade_serre`).
+
+### 14 skills au lieu de 8 : pas de gain net (5 décembre)
+
+Le second jeu (`explore_skills_v2`) ajoute 6 skills ciblés sur les domaines où la cascade
+reprenait des lignes sans charger de skill :
+- restauration et hébergement ;
+- sport, loisirs et événementiel ;
+- transport et logistique ;
+- automobile et cycles ;
+- commerce de détail spécialisé ;
+- enseignement et formation.
+
+Il élargit aussi la description de `sante-bien-etre` aux codes 86.90F, 96.02B, 96.04Z et
+96.09Z. Le jeu de 8 skills reste en place, inchangé.
+- Le second jeu est sur `s3://projet-ape/guidelines/skills/naf2008_v2/` et en local dans
+  `data/guidelines/naf2008/skills_v2/`.
+- Les verdicts `json`, `json_rep` et `explore_skills` sont repris des runs précédents.
+
+| Jeu de données | Variante | Accord majorité / Rappel des erreurs | Rejets à tort | Corrigés / cassés par rapport à `json` | Durée |
+|---|---|---|---|---|---|
+| Triple annotation | explore_skills (8) | 89,1 % | — | 38 / 15 | 6,8 s |
+| Triple annotation | explore_skills_v2 (14) | 88,0 % | — | 38 / 21 | 8,2 s |
+| Triple annotation | cascade_rejet (8) | 91,3 % | — | 35 / 0 | 4,7 s |
+| Triple annotation | cascade_rejet_v2 (14) | 90,9 % | — | 35 / 2 | 4,8 s |
+| Grille, tirage 1 | explore_skills (8) | 41,0 % | 6,4 % | 15 / 11 | 8,8 s |
+| Grille, tirage 1 | explore_skills_v2 (14) | 41,0 % | 5,8 % | 15 / 11 | 10,3 s |
+| Grille, tirage 2 | explore_skills (8) | 37,6 % | 3,5 % | 15 / 12 | 8,3 s |
+| Grille, tirage 2 | explore_skills_v2 (14) | 35,9 % | 3,7 % | 16 / 16 | 10,4 s |
+
+**Comparaison appariée de v2 contre v1**, sur les trois jeux de données réunis, sur les
+verdicts qui changent :
+
+| Domaines | Verdicts corrigés | Verdicts cassés |
+|---|---|---|
+| Domaines visés (56, 93, 47, 49, 52, 45, 85, 55) | 12 | 4 |
+| Autres domaines | 9 | 26 |
+
+- **Dans les domaines visés, v2 aide**, et la moitié des corrections suivent le
+  chargement d'un nouveau skill.
+- **Ailleurs, v2 dégrade, de façon diffuse.** Dans 11 des 26 verdicts cassés, le modèle n'a
+  chargé aucun skill, et aucun skill ne concentre les autres. La liste plus longue de
+  skills semble perturber le jugement sur les autres libellés, à moins que ce ne soit le
+  bruit propre du mode `explore`, qui n'a pas encore été mesuré.
+- **Chaque ligne coûte environ 1,5 s de plus.**
+
+**Décision :** garder le jeu de 8 skills par défaut. Avant d'en ajouter, il faut mesurer le
+bruit d'`explore_skills` rejoué à l'identique. On pourra ensuite tester l'ajout de skills un
+par un, seulement dans les domaines visés.
 
 ### Recommandation
 
