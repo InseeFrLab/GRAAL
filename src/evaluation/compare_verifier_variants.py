@@ -138,6 +138,9 @@ class VariantSpec:
     # mode `explore` : consignes SIRENE à la demande (outil), skills de codage
     explore_fiches: bool = False
     explore_skills: bool = False
+    # vérificateur en cascade : `json`, puis `explore_skills` selon ce déclencheur
+    # (cf. src.agents.closers.cascade) ; `mode` vaut alors "cascade"
+    cascade: str | None = None
 
     def verifier_kwargs(self) -> dict:
         out = {}
@@ -189,12 +192,17 @@ VARIANTS: dict[str, VariantSpec] = {
     "explore": VariantSpec("explore"),
     "explore_fiches": VariantSpec("explore", explore_fiches=True),
     "explore_skills": VariantSpec("explore", explore_fiches=True, explore_skills=True),
+    # `json` partout, `explore_skills` quand `json` rejette (ou hésite) ; rejouable sans
+    # appel depuis les checkpoints des deux (sous-commande `cascade`)
+    "cascade_rejet": VariantSpec("cascade", cascade="rejet"),
+    "cascade_serre": VariantSpec("cascade", cascade="serre"),
 }
 GROUPS = {
     "modes": [*(m for m in VERIFIER_MODES if m != "explore"), "json_rep"],
     "fiches": ["json", *(name for name, spec in VARIANTS.items() if spec.guideline)],
     "regle": ["json", "json_rep", "strict10", "strict0", "passage_full", "passage_full_strict10"],
     "explore": ["json", "json_rep", "explore", "explore_fiches", "explore_skills"],
+    "cascade": ["json", "json_rep", "explore_skills", "cascade_rejet", "cascade_serre"],
 }
 
 
@@ -230,6 +238,14 @@ class VerifierFactory:
 
     def build(self, variant: str, libelles: list[str]) -> MatchVerifier:
         spec = VARIANTS[variant]
+        if spec.cascade is not None:
+            from src.agents.closers.cascade import CascadeVerifier
+
+            verifier = CascadeVerifier(
+                self.build("json", libelles), self.build("explore_skills", libelles), spec.cascade
+            )
+            verifier.replicate = spec.replicate
+            return verifier
         kwargs = spec.verifier_kwargs()
         if spec.guideline is not None:
             kwargs["guidelines"] = self.provider(libelles).with_config(**spec.guideline.__dict__)
@@ -347,6 +363,53 @@ def _row_key(row: dict) -> tuple:
     return tuple(row[k] for k in KEY)
 
 
+def replay_cascade(run_dir: str, variant: str) -> dict:
+    """Écrit le checkpoint d'une variante en cascade à partir de ceux de `json` et
+    d'`explore_skills`, sans appel : le premier vérificateur ne voit jamais le second,
+    donc rejouer ses verdicts revient à faire tourner la cascade. Durée : celle de
+    `json`, plus celle d'`explore_skills` quand la ligne est reprise."""
+    from src.agents.closers.cascade import should_escalate
+
+    trigger = VARIANTS[variant].cascade
+    if trigger is None:
+        raise ValueError(f"{variant} n'est pas une variante en cascade")
+
+    def read(name: str) -> dict[tuple, dict]:
+        rows = {}
+        with open(checkpoint_path(run_dir, name)) as f:
+            for line in f:
+                row = json.loads(line)
+                rows[_row_key(row)] = row
+        return rows
+
+    fast, slow = read("json"), read("explore_skills")
+    out, escalated, missing = [], 0, 0
+    for key, first in fast.items():
+        if not should_escalate(
+            trigger, first["verdict"], first["match_score"], first["alternative_score"]
+        ):
+            out.append({**first, "escalated": False, "shared_from": None, "prompt_hash": None})
+            continue
+        second = slow.get(key)
+        if second is None:
+            missing += 1
+            continue
+        escalated += 1
+        out.append(
+            {
+                **second,
+                "duration_s": first["duration_s"] + second["duration_s"],
+                "escalated": True,
+                "shared_from": None,
+                "prompt_hash": None,
+            }
+        )
+    with open(checkpoint_path(run_dir, variant), "w") as f:
+        for row in out:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return {"rows": len(out), "escalated": escalated, "missing": missing}
+
+
 async def run_variants(
     sample: pl.DataFrame,
     verifiers: dict[str, MatchVerifier],
@@ -461,6 +524,7 @@ async def run_variants(
             "p_match": verification.p_match,
             "tool_call_count": verification.tool_call_count,
             "tools_used": getattr(verification, "tools_used", None),
+            "escalated": getattr(verification, "escalated", None),
             "second_pass": verification.second_pass,
             "attempt_count": verification.attempt_count,
             "guideline_fiches": verification.guideline_fiches,
@@ -529,6 +593,7 @@ def collect(run_dir: str, sample: pl.DataFrame, variants: list[str]) -> pl.DataF
                         "explanation",
                         "tool_call_count",
                         "tools_used",
+                        "escalated",
                         "second_pass",
                         "guideline_fiches",
                         "guideline_score",
@@ -577,6 +642,8 @@ def variant_metrics(df: pl.DataFrame, weighted: bool) -> dict:
     if "tool_call_count" in df.columns and df["tool_call_count"].drop_nulls().len():
         out["notice_read_rate"] = (df["tool_call_count"].drop_nulls() > 0).mean()
         out["tool_call_mean"] = df["tool_call_count"].drop_nulls().mean()
+    if "escalated" in df.columns and df["escalated"].drop_nulls().len():
+        out["escalated_rate"] = df["escalated"].drop_nulls().mean()
     if "second_pass" in df.columns and df["second_pass"].drop_nulls().len():
         out["second_pass_rate"] = df["second_pass"].drop_nulls().mean()
     if "guideline_fiches" in df.columns and df["guideline_fiches"].drop_nulls().len():
@@ -987,6 +1054,12 @@ def main() -> None:
     rep_p.add_argument("--variants", default="modes")
     rep_p.add_argument("--fiches", default=DEFAULT_FICHES)
 
+    cas_p = sub.add_parser(
+        "cascade", help="rejouer les variantes en cascade depuis json et explore_skills"
+    )
+    cas_p.add_argument("--run-dir", required=True)
+    cas_p.add_argument("--variants", default="cascade_rejet,cascade_serre")
+
     args = parser.parse_args()
     try:
         variants = expand_variants(args.variants)
@@ -995,6 +1068,15 @@ def main() -> None:
 
     if args.command == "report":
         report(args.run_dir, variants, args.fiches)
+        return
+    if args.command == "cascade":
+        for variant in variants:
+            stats = replay_cascade(args.run_dir, variant)
+            logger.info(
+                f"{variant} : {stats['rows']} lignes, {stats['escalated']} reprises par "
+                f"explore_skills ({stats['escalated'] / max(stats['rows'], 1):.0%}), "
+                f"{stats['missing']} sans verdict explore_skills (écartées)"
+            )
         return
 
     assert_clean(

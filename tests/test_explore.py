@@ -106,3 +106,67 @@ def test_explore_instructions_list_only_available_tools(tmp_path):
     (tmp_path / "immobilier.md").write_text(SKILL)
     full = explore_instructions(8, True, SkillLibrary.load(str(tmp_path)), VERDICT_TOOL_NAME)
     assert "chercher_consignes" in full and "`immobilier`" in full
+
+
+def test_cascade_escalates_on_trigger_only():
+    import asyncio
+
+    from src.agents.closers.cascade import CascadeVerifier, should_escalate
+
+    assert should_escalate("rejet", False, 90, 10)
+    assert not should_escalate("rejet", True, 60, 55)
+    assert should_escalate("serre", True, 60, 55)
+    assert not should_escalate("serre", True, 90, 10)
+    with pytest.raises(ValueError):
+        should_escalate("autre", True, 0, 0)
+
+    class Fake:
+        guidelines = None
+        skills = None
+
+        def __init__(self, is_match, score):
+            self.is_match, self.score, self.calls = is_match, score, 0
+
+        async def __call__(self, inp):
+            self.calls += 1
+            return SimpleNamespace(
+                is_match=self.is_match, match_score=self.score, alternative_score=10
+            )
+
+    fast, slow = Fake(False, 30), Fake(True, 90)
+    out = asyncio.run(CascadeVerifier(fast, slow, "rejet")(None))
+    assert out.is_match and out.escalated and slow.calls == 1
+    fast, slow = Fake(True, 90), Fake(False, 20)
+    out = asyncio.run(CascadeVerifier(fast, slow, "serre")(None))
+    assert out.is_match and out.escalated is False and slow.calls == 0
+
+
+def test_replay_cascade_takes_slow_row_when_triggered(tmp_path):
+    import json
+
+    import polars as pl
+
+    from src.evaluation.compare_verifier_variants import checkpoint_path, replay_cascade
+
+    def row(lib, verdict, match, alt, dur, code="0112Z"):
+        return {"libelle": lib, "current_code": "0111Z", "expected_code": "0111Z",
+                "verdict": verdict, "match_score": match, "alternative_score": alt,
+                "alternative_code": code, "duration_s": dur}  # fmt: skip
+
+    for variant, rows in {
+        "json": [row("a", False, 30, 80, 1.0), row("b", True, 90, 10, 1.0)],
+        "explore_skills": [row("a", True, 85, 40, 2.0, "0113Z"), row("b", False, 20, 90, 2.0)],
+    }.items():
+        with open(checkpoint_path(str(tmp_path), variant), "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
+    stats = replay_cascade(str(tmp_path), "cascade_rejet")
+    assert stats == {"rows": 2, "escalated": 1, "missing": 0}
+    out = {
+        r["libelle"]: r
+        for r in pl.read_ndjson(checkpoint_path(str(tmp_path), "cascade_rejet")).iter_rows(
+            named=True
+        )
+    }
+    assert out["a"]["verdict"] and out["a"]["escalated"] and out["a"]["duration_s"] == 3.0
+    assert out["a"]["alternative_code"] == "0113Z"
+    assert out["b"]["verdict"] and out["b"]["escalated"] is False

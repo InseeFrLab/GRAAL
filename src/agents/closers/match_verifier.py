@@ -302,6 +302,11 @@ class MatchVerificationResult(MatchAssessment):
         "skills chargés y figurent sous la forme `charger_skill:<nom>`.",
     )
     attempt_count: int | None = None
+    escalated: bool | None = Field(
+        default=None,
+        description="Vérificateur en cascade (cf. src.agents.closers.cascade) : le verdict "
+        "vient-il du second vérificateur ? None hors cascade.",
+    )
     second_pass: bool | None = Field(
         default=None,
         description="Mode `second_pass` : le verdict vient-il du second appel (notice de "

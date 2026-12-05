@@ -22,7 +22,8 @@ Outils (tous en lecture, sans effet de bord) :
 
 Les skills sont des fichiers Markdown à en-tête YAML (cf. SkillLibrary), écrits à
 partir des fiches SIRENE. Comme les fiches, ils sont internes : ils ne sont pas dans
-le dépôt, mais dans `data/guidelines/<nomenclature>/skills/` (ignoré par git).
+le dépôt, mais dans `data/guidelines/<nomenclature>/skills/` (ignoré par git) et, pour
+référence, sur S3 (SKILLS_S3_DIR).
 """
 
 from __future__ import annotations
@@ -46,6 +47,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 DEFAULT_SKILLS_DIR = os.path.join("data", "guidelines", NOMENCLATURE.key, "skills")
+# Copie de référence des brouillons (internes, comme les fiches) : à passer en
+# `--skills` pour ne pas dépendre d'une copie locale.
+SKILLS_S3_DIR = f"s3://projet-ape/guidelines/skills/{NOMENCLATURE.key}"
 
 # Bornes des réponses d'outil : chaque token lu est relu à chaque tour suivant.
 KEYWORD_HITS = 12
@@ -105,10 +109,14 @@ class SkillLibrary:
 
     @classmethod
     def load(cls, directory: str = DEFAULT_SKILLS_DIR) -> "SkillLibrary":
+        """Les skills d'un dossier local ou S3 (`s3://...`, cf. SKILLS_S3_DIR)."""
+        from src.utils import storage
+
         skills = []
-        for name in sorted(os.listdir(directory)):
+        for name in storage.list_dir(directory):
             if name.endswith(".md"):
-                with open(os.path.join(directory, name), encoding="utf-8") as f:
+                path = directory.rstrip("/") + "/" + name
+                with storage.open_path(path, "r", encoding="utf-8") as f:
                     skills.append(parse_skill(f.read()))
         if not skills:
             raise ValueError(f"aucun skill dans {directory}")

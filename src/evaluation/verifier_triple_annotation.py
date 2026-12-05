@@ -244,6 +244,7 @@ def collect(run_dir: str, sample: pl.DataFrame, variants: list[str]) -> pl.DataF
                 "guideline_score",
                 "tool_call_count",
                 "tools_used",
+                "escalated",
                 "shared_from",
             )
             if c in df.columns
