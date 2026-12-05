@@ -197,6 +197,10 @@ VARIANTS: dict[str, VariantSpec] = {
     "explore": VariantSpec("explore"),
     "explore_fiches": VariantSpec("explore", explore_fiches=True),
     "explore_skills": VariantSpec("explore", explore_fiches=True, explore_skills=True),
+    # témoin de bruit du mode `explore` : `explore_skills` rejoué
+    "explore_skills_rep": VariantSpec(
+        "explore", explore_fiches=True, explore_skills=True, replicate=1
+    ),
     # `json` partout, `explore_skills` quand `json` rejette (ou hésite) ; rejouable sans
     # appel depuis les checkpoints des deux (sous-commande `cascade`)
     "cascade_rejet": VariantSpec("cascade", cascade="rejet"),
@@ -222,6 +226,7 @@ GROUPS = {
         "cascade_rejet",
         "cascade_rejet_v2",
     ],
+    "bruit_explore": ["json", "json_rep", "explore_skills", "explore_skills_rep"],
 }
 
 
