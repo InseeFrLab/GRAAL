@@ -20,9 +20,11 @@ soumis au secret statistique. Les sorties détaillées restent en local, sous `d
 >   6 à 8 points de rappel sur la grille.
 > - Les skills sont des brouillons, à faire valider. Ils sont sur
 >   `s3://projet-ape/guidelines/skills/naf2008/`.
-> - Passer de 8 à 14 skills n'apporte pas de gain net : les 6 nouveaux améliorent les
->   domaines visés (12 verdicts corrigés pour 4 cassés) mais dégradent les autres
->   (9 pour 26). On garde les 8.
+> - Passer de 8 à 14 skills ne change rien de mesurable. `explore_skills` rejoué à
+>   l'identique change autant de verdicts (4,6 %) que le passage à 14 skills, et casse
+>   autant de verdicts hors des domaines visés (24 contre 26). Signaler dans le message
+>   les skills qui citent le code jugé ne change rien non plus. On garde les 8 ; la
+>   suite est la validation des skills, pas leur nombre.
 >
 > **Mise à jour du 4 décembre au soir (section 00).**
 > - Le gain des fiches **ne se confirme pas** sur un second tirage disjoint de 300 paires :
@@ -272,9 +274,56 @@ verdicts qui changent :
   bruit propre du mode `explore`, qui n'a pas encore été mesuré.
 - **Chaque ligne coûte environ 1,5 s de plus.**
 
-**Décision :** garder le jeu de 8 skills par défaut. Avant d'en ajouter, il faut mesurer le
-bruit d'`explore_skills` rejoué à l'identique. On pourra ensuite tester l'ajout de skills un
-par un, seulement dans les domaines visés.
+**Décision :** garder le jeu de 8 skills par défaut. La sous-section suivante mesure le
+bruit d'`explore_skills` rejoué : l'écart de v2 en fait partie.
+
+### Bruit du mode `explore`, et skills signalés dans le message (5 décembre, soir)
+
+Deux variantes complètent la comparaison précédente :
+- `explore_skills_rep` : `explore_skills` rejoué, même prompt, même modèle, pour mesurer
+  le bruit d'un run à l'autre ;
+- `explore_skills_v2_hint` : le jeu de 14 skills, et le message signale les skills dont
+  la liste de codes contient le code jugé (88 à 90 % des lignes en ont au moins un).
+  C'est un test de l'hypothèse selon laquelle la liste plus longue gêne le repérage.
+
+| Jeu de données | explore_skills (8) | rejoué (8) | v2 (14) | v2 signalé (14) |
+|---|---|---|---|---|
+| Triple annotation : accord majorité | 89,1 % | 88,4 % | 88,0 % | 88,0 % |
+| Triple annotation : corrigés / cassés vs `json` | 38 / 15 | 34 / 15 | 38 / 21 | 35 / 18 |
+| Triple annotation, cascade_rejet : accord majorité | 91,3 % | — | 90,9 % | 90,7 % |
+| Tirage 1 : rappel des erreurs / rejets à tort | 41,0 % / 6,4 % | 43,1 % / 7,4 % | 41,0 % / 5,8 % | 42,6 % / 4,3 % |
+| Tirage 2 : rappel des erreurs / rejets à tort | 37,6 % / 3,5 % | 37,7 % / 3,7 % | 35,9 % / 3,7 % | 40,3 % / 4,4 % |
+| Durée par ligne (triple) | 6,8 s | 8,4 s | 8,2 s | 7,1 s |
+
+**Comparaison appariée contre `explore_skills`**, trois jeux de données réunis
+(1 105 lignes), verdicts corrigés / cassés :
+
+| Variante | Domaines visés | Autres domaines |
+|---|---|---|
+| rejoué (bruit) | 5 / 3 | 18 / 24 |
+| v2 (14 skills) | 12 / 4 | 9 / 26 |
+| v2 signalé | 9 / 4 | 20 / 23 |
+
+- **Le bruit d'`explore` est celui de `json`** : 4,6 % des verdicts changent d'un run à
+  l'autre (51 sur 1 105, contre 61 sur 1 370 pour `json`). Le gain d'`explore_skills`
+  sur `json` se reproduit (34 corrigés pour 15 cassés).
+- **Les 26 verdicts cassés par v2 hors des domaines visés sont du bruit** : le run rejoué
+  en casse 24. Le déséquilibre corrigés / cassés du run rejoué vient de ce
+  qu'`explore_skills` est le meilleur des runs mesurés : un nouveau tirage le rattrape
+  rarement.
+- **Le gain dans les domaines visés (12 / 4, puis 9 / 4) reste dans la marge** : une
+  quinzaine de verdicts, contre 5 / 3 pour le bruit.
+- Signaler les skills ne change pas l'exactitude ; il fait gagner environ 1 s par ligne
+  par rapport à v2.
+
+**Conclusion.** Sur ces jeux (environ 1 100 lignes), la composition du jeu de skills ne
+se mesure pas : la différence entre deux jeux raisonnables est sous le bruit. Le gain
+vient du mode `explore` avec des skills, pas de leur nombre. On garde les 8 skills.
+- L'effort utile porte maintenant sur la validation par un expert du contenu des skills
+  (une règle fausse se propage à tous les libellés qu'elle couvre).
+- Ensuite, l'intégration de `cascade_rejet` en production.
+- Comparer deux jeux de skills demanderait un échantillon ciblé plusieurs fois plus
+  grand, ou plusieurs runs rejoués de chaque variante.
 
 ### Recommandation
 
