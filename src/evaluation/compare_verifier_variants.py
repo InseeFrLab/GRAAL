@@ -135,6 +135,9 @@ class VariantSpec:
     # règle de décision dite au modèle (cf. MatchVerifier) ; None : celle par défaut
     margin: int | None = None
     incompatible_below: int | None = None
+    # mode `explore` : consignes SIRENE à la demande (outil), skills de codage
+    explore_fiches: bool = False
+    explore_skills: bool = False
 
     def verifier_kwargs(self) -> dict:
         out = {}
@@ -181,12 +184,62 @@ VARIANTS: dict[str, VariantSpec] = {
     # avec les modes qui lisent d'autres notices
     "second_pass+passage_full": VariantSpec("second_pass", _PASSAGE_FULL),
     "tool_verdict+passage_full": VariantSpec("tool_verdict", _PASSAGE_FULL),
+    # navigation libre dans les notices (cf. src.agents.closers.explore), puis avec
+    # les consignes à la demande, puis avec les skills de codage en plus
+    "explore": VariantSpec("explore"),
+    "explore_fiches": VariantSpec("explore", explore_fiches=True),
+    "explore_skills": VariantSpec("explore", explore_fiches=True, explore_skills=True),
 }
 GROUPS = {
-    "modes": [*VERIFIER_MODES, "json_rep"],
+    "modes": [*(m for m in VERIFIER_MODES if m != "explore"), "json_rep"],
     "fiches": ["json", *(name for name, spec in VARIANTS.items() if spec.guideline)],
     "regle": ["json", "json_rep", "strict10", "strict0", "passage_full", "passage_full_strict10"],
+    "explore": ["json", "json_rep", "explore", "explore_fiches", "explore_skills"],
 }
+
+
+class VerifierFactory:
+    """Construit le vérificateur de chaque variante ; l'index des fiches et les skills
+    ne sont chargés qu'une fois, et seulement si une variante en a besoin."""
+
+    def __init__(self, graph: Graph, fiches_path: str, skills_dir: str | None = None):
+        self.graph = graph
+        self.fiches_path = fiches_path
+        self.skills_dir = skills_dir
+        self._index = None
+        self._skills = None
+        self._provider = None
+
+    def index(self) -> GuidelineIndex:
+        if self._index is None:
+            self._index = GuidelineIndex.load(self.fiches_path)
+        return self._index
+
+    def skills(self):
+        if self._skills is None:
+            from src.agents.closers.explore import DEFAULT_SKILLS_DIR, SkillLibrary
+
+            self._skills = SkillLibrary.load(self.skills_dir or DEFAULT_SKILLS_DIR)
+        return self._skills
+
+    def provider(self, libelles: list[str]) -> GuidelineProvider:
+        if self._provider is None:
+            self._provider = GuidelineProvider(self.index(), GuidelineConfig())
+            self._provider.prefetch(libelles)
+        return self._provider
+
+    def build(self, variant: str, libelles: list[str]) -> MatchVerifier:
+        spec = VARIANTS[variant]
+        kwargs = spec.verifier_kwargs()
+        if spec.guideline is not None:
+            kwargs["guidelines"] = self.provider(libelles).with_config(**spec.guideline.__dict__)
+        if spec.explore_fiches:
+            kwargs["fiche_index"] = self.index()
+        if spec.explore_skills:
+            kwargs["skills"] = self.skills()
+        verifier = MatchVerifier(self.graph, mode=spec.mode, **kwargs)
+        verifier.replicate = spec.replicate
+        return verifier
 
 
 def expand_variants(arg: str) -> list[str]:
@@ -268,6 +321,9 @@ def _verifier_fingerprint(verifier: MatchVerifier) -> str:
         text = verifier.get_instructions() + json.dumps(
             verifier.get_output_type().model_json_schema(), sort_keys=True
         )
+        skills = getattr(verifier, "skills", None)
+        if skills is not None:  # le corps des skills n'est pas dans les instructions
+            text += "".join(s.body for s in skills.skills.values())
         cached = hashlib.sha256(text.encode()).hexdigest()[:16]
         verifier._fingerprint = cached
     return cached
@@ -404,6 +460,7 @@ async def run_variants(
             "explanation": verification.explanation,
             "p_match": verification.p_match,
             "tool_call_count": verification.tool_call_count,
+            "tools_used": getattr(verification, "tools_used", None),
             "second_pass": verification.second_pass,
             "attempt_count": verification.attempt_count,
             "guideline_fiches": verification.guideline_fiches,
@@ -471,6 +528,7 @@ def collect(run_dir: str, sample: pl.DataFrame, variants: list[str]) -> pl.DataF
                     for c in (
                         "explanation",
                         "tool_call_count",
+                        "tools_used",
                         "second_pass",
                         "guideline_fiches",
                         "guideline_score",
@@ -914,6 +972,7 @@ def main() -> None:
         help=f"variantes ou groupes ({', '.join(GROUPS)}), séparés par des virgules",
     )
     run_p.add_argument("--fiches", default=DEFAULT_FICHES)
+    run_p.add_argument("--skills", default=None, help="dossier des skills (mode explore)")
     run_p.add_argument("--import-run", help="run précédent dont reprendre échantillon et verdicts")
     run_p.add_argument("--concurrency", type=int, default=8)
     run_p.add_argument("--resume", action="store_true")
@@ -974,21 +1033,9 @@ def main() -> None:
         + f") -> {run_dir}"
     )
 
-    base_provider = None
-    if any(VARIANTS[v].guideline for v in variants):
-        index = GuidelineIndex.load(args.fiches)
-        base_provider = GuidelineProvider(index, GuidelineConfig())
-        base_provider.prefetch(sample["libelle"].to_list())
-    verifiers = {}
-    for variant in variants:
-        spec = VARIANTS[variant]
-        provider = None
-        if spec.guideline is not None:
-            provider = base_provider.with_config(**spec.guideline.__dict__)
-        verifiers[variant] = MatchVerifier(
-            graph, mode=spec.mode, guidelines=provider, **spec.verifier_kwargs()
-        )
-        verifiers[variant].replicate = spec.replicate
+    factory = VerifierFactory(graph, args.fiches, args.skills)
+    libelles = sample["libelle"].to_list()
+    verifiers = {variant: factory.build(variant, libelles) for variant in variants}
     asyncio.run(run_variants(sample, verifiers, run_dir, args.concurrency, resume, args.seed))
     report(run_dir, variants, args.fiches)
 

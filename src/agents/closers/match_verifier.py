@@ -40,6 +40,7 @@ heures.
 """
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -58,7 +59,8 @@ from src.neo4j_graph.graph import Graph
 from src.nomenclature import NOMENCLATURE
 
 if TYPE_CHECKING:
-    from src.guidelines.index import GuidelineContext, GuidelineProvider
+    from src.agents.closers.explore import SkillLibrary
+    from src.guidelines.index import GuidelineContext, GuidelineIndex, GuidelineProvider
 
 logger = logging.getLogger(__name__)
 
@@ -125,8 +127,17 @@ _IS_MATCH_KEY = re.compile(r'(?:"is_match"\s*:|<parameter=is_match>)\s*$')
 # - `second_pass` : `json`, puis, si le verdict est serré (écart de scores sous
 #   ALTERNATIVE_WINS_MARGIN), un second appel `json` avec la notice de l'alternative
 #   dans le prompt. La lecture de notice est décidée par une règle, plus par le modèle.
-VerifierMode = Literal["json", "tool_verdict", "second_pass"]
-VERIFIER_MODES: tuple[str, ...] = ("json", "tool_verdict", "second_pass")
+# - `explore` : comme `tool_verdict` (verdict par outil, `tool_choice="required"`),
+#   mais avec de quoi naviguer dans les notices sur plusieurs tours : recherche dans
+#   les notices, codes voisins, et, s'ils sont fournis, consignes SIRENE et skills de
+#   codage (cf. src.agents.closers.explore).
+VerifierMode = Literal["json", "tool_verdict", "second_pass", "explore"]
+VERIFIER_MODES: tuple[str, ...] = ("json", "tool_verdict", "second_pass", "explore")
+# Modes où le verdict passe par l'outil de verdict.
+TOOL_MODES: tuple[str, ...] = ("tool_verdict", "explore")
+# Tours du mode `explore` : jusqu'à EXPLORE_MAX_TURNS - 1 rondes d'outils, puis le
+# verdict. Avec qwen4 (~4 s par tour), 8 tours bornent la ligne vers 30 s.
+EXPLORE_MAX_TURNS = 8
 
 VERDICT_TOOL_NAME = "soumettre_verdict"
 
@@ -285,6 +296,11 @@ class MatchVerificationResult(MatchAssessment):
         "(cf. p_match_from_logprobs). None si l'endpoint n'a pas renvoyé de logprobs.",
     )
     tool_call_count: int | None = None
+    tools_used: list[str] | None = Field(
+        default=None,
+        description="Outils de lecture appelés, dans l'ordre (modes à outils). Les "
+        "skills chargés y figurent sous la forme `charger_skill:<nom>`.",
+    )
     attempt_count: int | None = None
     second_pass: bool | None = Field(
         default=None,
@@ -407,6 +423,9 @@ class MatchVerifier(BaseAgent):
         guidelines: "GuidelineProvider | None" = None,
         margin: int = ALTERNATIVE_WINS_MARGIN,
         incompatible_below: int = INCOMPATIBLE_BELOW,
+        fiche_index: "GuidelineIndex | None" = None,
+        skills: "SkillLibrary | None" = None,
+        explore_turns: int = EXPLORE_MAX_TURNS,
     ):
         if mode not in VERIFIER_MODES:
             raise ValueError(f"mode inconnu : {mode!r} (attendu : {', '.join(VERIFIER_MODES)})")
@@ -420,9 +439,21 @@ class MatchVerifier(BaseAgent):
         # bénéfice du doute (cf. ALTERNATIVE_WINS_MARGIN) ; une règle plus stricte ne
         # sert qu'à l'évaluer, et seulement en sortie structurée.
         if (margin, incompatible_below) != (ALTERNATIVE_WINS_MARGIN, INCOMPATIBLE_BELOW) and (
-            mode == "tool_verdict"
+            mode in TOOL_MODES
         ):
             raise ValueError("règle de décision non standard : modes json et second_pass seulement")
+        if (fiche_index is not None or skills is not None) and mode != "explore":
+            raise ValueError("consignes à la demande et skills : mode explore seulement")
+        # Outils du mode `explore` (cf. get_tools) : la recherche par mots lit toutes
+        # les notices une fois, à la construction.
+        self.fiche_index = fiche_index
+        self.skills = skills
+        self.explore_turns = explore_turns
+        self.notice_search = None
+        if mode == "explore":
+            from src.agents.closers.explore import NoticeSearch
+
+            self.notice_search = NoticeSearch.from_graph(graph)
         self.margin = margin
         self.incompatible_below = incompatible_below
         # Le résumé est lu dans Neo4j à la construction, pas dans le fichier texte de
@@ -433,7 +464,7 @@ class MatchVerifier(BaseAgent):
         level = SUMMARY_MAX_LEVEL if summary_max_level is None else summary_max_level
         self.summary = build_summary_text(graph.get_summary_tree(level), level)
         super().__init__(graph)
-        if mode == "tool_verdict":
+        if mode in TOOL_MODES:
             # Même agent, sans sortie structurée : le verdict passe par un outil, et
             # l'appel de cet outil termine la boucle (StopAtTools). `reset_tool_choice`
             # à False, sinon le SDK repasse en `auto` après la lecture des notices et le
@@ -471,6 +502,12 @@ class MatchVerifier(BaseAgent):
         `tool_verdict`, le verdict passe lui-même par un outil et `get_notices`
         redevient utilisable.
         """
+        if self.mode == "explore":
+            from src.agents.closers.explore import make_explore_tools
+
+            return make_explore_tools(
+                self.graph, self.notice_search, self.fiche_index, self.skills
+            )
         return self.graph.get_notice_tools()
 
     def get_max_turns(self) -> int:
@@ -495,6 +532,8 @@ class MatchVerifier(BaseAgent):
         une seconde lecture plutôt que de faire échouer la ligne. C'est à mesurer
         (`tool_call_count`) : s'il s'en sert souvent, la ligne coûte trois blocs <think>.
         """
+        if self.mode == "explore":
+            return self.explore_turns
         return 3 if self.mode == "tool_verdict" else 2
 
     def get_model_settings(self) -> ModelSettings:
@@ -530,6 +569,11 @@ class MatchVerifier(BaseAgent):
             # côté de la demande de notices ne les aurait pas lues).
             settings["tool_choice"] = "required"
             settings["parallel_tool_calls"] = False
+        elif self.mode == "explore":
+            # Plusieurs lectures dans le même tour : le budget est en tours, pas en
+            # appels. Le verdict, lui, est demandé seul (cf. explore_instructions).
+            settings["tool_choice"] = "required"
+            settings["parallel_tool_calls"] = True
         else:
             # Sortie structurée : selon le serveur, `response_format` empêche ou non les
             # appels d'outil. Avec qwen3-6-35b-moe il les empêchait (le mode `json` n'a
@@ -556,15 +600,7 @@ class MatchVerifier(BaseAgent):
 
         {self.summary}
 
-        Ce résumé ne donne que le code et le nom : il ne contient pas les notices
-        officielles (inclusions, exclusions, règle d'affectation). L'outil
-        `get_notices` te donne la notice de plusieurs codes d'un seul appel. Tu n'y as
-        droit qu'une fois, alors demande tous tes candidats dans le même appel. Sers-t'en
-        quand, et seulement quand, la notice déciderait : si ton alternative te paraît
-        aussi bonne que le code jugé — moins de 20 points d'écart — lis sa notice
-        avant de trancher, car c'est dans les exclusions que se règlent ces cas-là. Si
-        l'écart est franc, conclus directement. La notice du code jugé, elle, t'est déjà
-        donnée dans le message : ne la redemande jamais.
+{self._tools_paragraph()}
 
 {NOMENCLATURE.reading_rules}
 
@@ -588,6 +624,23 @@ class MatchVerifier(BaseAgent):
             if self.mode == "tool_verdict"
             else ""
         )
+
+    def _tools_paragraph(self) -> str:
+        if self.mode == "explore":
+            from src.agents.closers.explore import explore_instructions
+
+            return explore_instructions(
+                self.explore_turns, self.fiche_index is not None, self.skills, VERDICT_TOOL_NAME
+            )
+        return """        Ce résumé ne donne que le code et le nom : il ne contient pas les notices
+        officielles (inclusions, exclusions, règle d'affectation). L'outil
+        `get_notices` te donne la notice de plusieurs codes d'un seul appel. Tu n'y as
+        droit qu'une fois, alors demande tous tes candidats dans le même appel. Sers-t'en
+        quand, et seulement quand, la notice déciderait : si ton alternative te paraît
+        aussi bonne que le code jugé — moins de 20 points d'écart — lis sa notice
+        avant de trancher, car c'est dans les exclusions que se règlent ces cas-là. Si
+        l'écart est franc, conclus directement. La notice du code jugé, elle, t'est déjà
+        donnée dans le message : ne la redemande jamais."""
 
     def _decision_rule(self) -> str:
         if (self.margin, self.incompatible_below) == (ALTERNATIVE_WINS_MARGIN, INCOMPATIBLE_BELOW):
@@ -679,7 +732,7 @@ class MatchVerifier(BaseAgent):
         answer_line = (
             f"Rends ton verdict avec `{VERDICT_TOOL_NAME}`, en remplissant ses champs "
             "dans cet ordre :"
-            if self.mode == "tool_verdict"
+            if self.mode in TOOL_MODES
             else "Réponds dans cet ordre :"
         )
 
@@ -710,7 +763,7 @@ class MatchVerifier(BaseAgent):
         guideline = await self._guideline(
             match_verification_input.activity, match_verification_input.code
         )
-        if self.mode == "tool_verdict":
+        if self.mode in TOOL_MODES:
             result = await self._call_tool_verdict(match_verification_input, guideline)
             return self._with_guidelines(result, guideline)
 
@@ -789,7 +842,26 @@ class MatchVerifier(BaseAgent):
             p_match=p_match_from_token_logprobs(sink[-1]) if sink else None,
             # Appels de lecture seulement : l'appel de verdict est la réponse.
             tool_call_count=count_tool_calls(result) - 1,
+            tools_used=_tools_used(result),
         )
+
+
+def _tools_used(result) -> list[str]:
+    """Les outils de lecture appelés, dans l'ordre ; un skill avec son nom."""
+    used = []
+    for item in result.new_items:
+        if item.type != "tool_call_item":
+            continue
+        name = getattr(item.raw_item, "name", "?")
+        if name == VERDICT_TOOL_NAME:
+            continue
+        if name == "charger_skill":
+            try:
+                name += ":" + json.loads(item.raw_item.arguments).get("nom", "?")
+            except (ValueError, AttributeError):
+                name += ":?"
+        used.append(name)
+    return used
 
 
 def _same_code(a: str | None, b: str | None) -> bool:

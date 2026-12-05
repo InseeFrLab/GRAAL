@@ -47,11 +47,10 @@ import subprocess
 
 import polars as pl
 
-from src.agents.closers.match_verifier import MatchVerifier
 from src.config import neo4j_config
 from src.evaluation.compare_verifier_variants import (
     KEY,
-    VARIANTS,
+    VerifierFactory,
     checkpoint_path,
     expand_variants,
     run_variants,
@@ -59,7 +58,7 @@ from src.evaluation.compare_verifier_variants import (
 from src.evaluation.conventions_naf2008 import is_holdout
 from src.evaluation.match_verifier_eval import PROMPT_FILES
 from src.evaluation.metrics import normalize_code
-from src.guidelines.index import DEFAULT_FICHES, GuidelineConfig, GuidelineIndex, GuidelineProvider
+from src.guidelines.index import DEFAULT_FICHES
 from src.neo4j_graph.graph import Graph
 from src.utils.logging import configure_logging
 from src.utils.run_provenance import assert_clean, run_subpath
@@ -243,6 +242,8 @@ def collect(run_dir: str, sample: pl.DataFrame, variants: list[str]) -> pl.DataF
                 "explanation",
                 "guideline_fiches",
                 "guideline_score",
+                "tool_call_count",
+                "tools_used",
                 "shared_from",
             )
             if c in df.columns
@@ -554,6 +555,7 @@ def main() -> None:
     run_p.add_argument("--limit", type=int, default=None, help="essai : n tâches au plus")
     run_p.add_argument("--seed", type=int, default=0)
     run_p.add_argument("--fiches", default=DEFAULT_FICHES)
+    run_p.add_argument("--skills", default=None, help="dossier des skills (mode explore)")
     run_p.add_argument("--concurrency", type=int, default=8)
     run_p.add_argument("--resume", action="store_true")
     run_p.add_argument(
@@ -605,18 +607,9 @@ def main() -> None:
         + f") -> {run_dir}"
     )
 
-    base_provider = None
-    if any(VARIANTS[v].guideline for v in variants):
-        base_provider = GuidelineProvider(GuidelineIndex.load(args.fiches), GuidelineConfig())
-        base_provider.prefetch(sample["libelle"].to_list())
-    verifiers = {}
-    for variant in variants:
-        spec = VARIANTS[variant]
-        provider = base_provider.with_config(**spec.guideline.__dict__) if spec.guideline else None
-        verifiers[variant] = MatchVerifier(
-            graph, mode=spec.mode, guidelines=provider, **spec.verifier_kwargs()
-        )
-        verifiers[variant].replicate = spec.replicate
+    factory = VerifierFactory(graph, args.fiches, args.skills)
+    libelles = sample["libelle"].to_list()
+    verifiers = {variant: factory.build(variant, libelles) for variant in variants}
     asyncio.run(
         run_variants(
             sample.select(*KEY).unique(maintain_order=True),
