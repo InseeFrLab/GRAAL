@@ -170,3 +170,16 @@ def test_replay_cascade_takes_slow_row_when_triggered(tmp_path):
     assert out["a"]["verdict"] and out["a"]["escalated"] and out["a"]["duration_s"] == 3.0
     assert out["a"]["alternative_code"] == "0113Z"
     assert out["b"]["verdict"] and out["b"]["escalated"] is False
+
+
+def test_skill_hints_match_codes_with_or_without_dot(tmp_path):
+    from src.agents.closers.explore import skill_hint_line
+
+    (tmp_path / "immobilier.md").write_text(SKILL)
+    lib = SkillLibrary.load(str(tmp_path))
+    assert lib.covering("6820B") == ["immobilier"] == lib.covering("68.20B")
+    assert skill_hint_line(lib, "6820A").endswith("`immobilier`.")
+    assert skill_hint_line(lib, "4329A").endswith("aucun.")
+    bare = explore_instructions(8, True, lib, VERDICT_TOOL_NAME)
+    hinted = explore_instructions(8, True, lib, VERDICT_TOOL_NAME, skill_hints=True)
+    assert hinted.startswith(bare) and "citent le code jugé" in hinted

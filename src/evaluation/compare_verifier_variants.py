@@ -146,6 +146,8 @@ class VariantSpec:
     # jeu de skills : None, celui par défaut (ou --skills) ; sinon un suffixe de dossier
     # (« v2 » : data/guidelines/<nomenclature>/skills_v2), pour comparer deux jeux
     skills_set: str | None = None
+    # mode `explore` : le message signale les skills qui citent le code jugé
+    skill_hints: bool = False
 
     def verifier_kwargs(self) -> dict:
         out = {}
@@ -211,6 +213,12 @@ VARIANTS: dict[str, VariantSpec] = {
         "explore", explore_fiches=True, explore_skills=True, skills_set="v2"
     ),
     "cascade_rejet_v2": VariantSpec("cascade", cascade="rejet", slow="explore_skills_v2"),
+    # les skills qui citent le code jugé signalés dans le message, plutôt que repérés
+    # par le modèle dans l'index
+    "explore_skills_v2_hint": VariantSpec(
+        "explore", explore_fiches=True, explore_skills=True, skills_set="v2", skill_hints=True
+    ),
+    "cascade_rejet_v2_hint": VariantSpec("cascade", cascade="rejet", slow="explore_skills_v2_hint"),
 }
 GROUPS = {
     "modes": [*(m for m in VERIFIER_MODES if m != "explore"), "json_rep"],
@@ -281,6 +289,8 @@ class VerifierFactory:
             kwargs["fiche_index"] = self.index()
         if spec.explore_skills:
             kwargs["skills"] = self.skills(spec.skills_set)
+        if spec.skill_hints:
+            kwargs["skill_hints"] = True
         verifier = MatchVerifier(self.graph, mode=spec.mode, **kwargs)
         verifier.replicate = spec.replicate
         return verifier

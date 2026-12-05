@@ -125,6 +125,15 @@ class SkillLibrary:
     def index_text(self) -> str:
         return "\n".join(f"        - `{s.name}` : {s.description}" for s in self.skills.values())
 
+    def covering(self, code: str) -> list[str]:
+        """Les skills dont la liste de codes contient `code` (avec ou sans point)."""
+        key = code.replace(".", "").upper()
+        return [
+            s.name
+            for s in self.skills.values()
+            if key in {c.replace(".", "").upper() for c in s.codes}
+        ]
+
     def read(self, name: str) -> str:
         skill = self.skills.get(name.strip().strip("`"))
         if skill is None:
@@ -349,8 +358,21 @@ def make_explore_tools(
     return tools
 
 
+def skill_hint_line(skills: SkillLibrary, code: str) -> str:
+    """Ligne ajoutée au message (mode `explore` avec `skill_hints`) : les skills qui
+    citent le code jugé, pour que le modèle n'ait pas à les repérer dans l'index."""
+    names = skills.covering(code)
+    if not names:
+        return "Skills qui citent ce code : aucun."
+    return "Skills qui citent ce code : " + ", ".join(f"`{n}`" for n in names) + "."
+
+
 def explore_instructions(
-    max_turns: int, has_fiches: bool, skills: SkillLibrary | None, verdict_tool: str
+    max_turns: int,
+    has_fiches: bool,
+    skills: SkillLibrary | None,
+    verdict_tool: str,
+    skill_hints: bool = False,
 ) -> str:
     """Le paragraphe des instructions propre au mode `explore` (remplace celui qui
     rationne `get_notices`)."""
@@ -388,4 +410,9 @@ def explore_instructions(
 
         Skills disponibles (charge celui qui couvre le libellé avant de conclure) :
 {skills.index_text()}"""
+        if skill_hints:
+            text += """
+
+        Le message signale les skills qui citent le code jugé : c'est une piste, pas
+        une obligation ; le libellé peut relever d'un autre skill, ou d'aucun."""
     return text

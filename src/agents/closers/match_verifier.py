@@ -431,6 +431,7 @@ class MatchVerifier(BaseAgent):
         fiche_index: "GuidelineIndex | None" = None,
         skills: "SkillLibrary | None" = None,
         explore_turns: int = EXPLORE_MAX_TURNS,
+        skill_hints: bool = False,
     ):
         if mode not in VERIFIER_MODES:
             raise ValueError(f"mode inconnu : {mode!r} (attendu : {', '.join(VERIFIER_MODES)})")
@@ -454,6 +455,10 @@ class MatchVerifier(BaseAgent):
         self.fiche_index = fiche_index
         self.skills = skills
         self.explore_turns = explore_turns
+        # Signaler dans le message les skills qui citent le code jugé
+        if skill_hints and skills is None:
+            raise ValueError("skill_hints sans skills")
+        self.skill_hints = skill_hints
         self.notice_search = None
         if mode == "explore":
             from src.agents.closers.explore import NoticeSearch
@@ -510,9 +515,7 @@ class MatchVerifier(BaseAgent):
         if self.mode == "explore":
             from src.agents.closers.explore import make_explore_tools
 
-            return make_explore_tools(
-                self.graph, self.notice_search, self.fiche_index, self.skills
-            )
+            return make_explore_tools(self.graph, self.notice_search, self.fiche_index, self.skills)
         return self.graph.get_notice_tools()
 
     def get_max_turns(self) -> int:
@@ -635,7 +638,11 @@ class MatchVerifier(BaseAgent):
             from src.agents.closers.explore import explore_instructions
 
             return explore_instructions(
-                self.explore_turns, self.fiche_index is not None, self.skills, VERDICT_TOOL_NAME
+                self.explore_turns,
+                self.fiche_index is not None,
+                self.skills,
+                VERDICT_TOOL_NAME,
+                self.skill_hints,
             )
         return """        Ce résumé ne donne que le code et le nom : il ne contient pas les notices
         officielles (inclusions, exclusions, règle d'affectation). L'outil
@@ -831,6 +838,10 @@ class MatchVerifier(BaseAgent):
         guideline: "GuidelineContext | None" = None,
     ):
         prompt = self.build_prompt(match_verification_input, guideline=guideline)
+        if self.skill_hints:
+            from src.agents.closers.explore import skill_hint_line
+
+            prompt += "\n\n" + skill_hint_line(self.skills, match_verification_input.code)
         sink: list = []
         token = _CAPTURED_LOGPROBS.set(sink)
         try:
