@@ -110,6 +110,18 @@ RESULTS_FILENAME = "results.parquet"
 SUMMARY_FILENAME = "summary.json"
 REPORT_FILENAME = "report.md"
 STRATA = ("serre", "erreur", "juste")
+POPULATIONS = ("holdout", "all")
+PARTS = ("holdout", "decouverte")
+# Bootstrap apparié des écarts entre deux variantes (cf. paired_bootstrap) : tirages,
+# niveau de l'intervalle, comparaisons calculées quand les deux variantes sont là.
+BOOTSTRAP_DRAWS = 2000
+BOOTSTRAP_LEVEL = 0.95
+BOOTSTRAP_PAIRS = (
+    ("cascade_rejet", "explore_skills"),
+    ("cascade_rejet", "json"),
+    ("explore_skills", "json"),
+    ("cascade_serre", "explore_skills"),
+)
 # La référence : le run complet déjà calculé, mode `json`, sur un commit antérieur.
 REFERENCE = "reference"
 
@@ -235,6 +247,9 @@ GROUPS = {
         "cascade_rejet_v2",
     ],
     "bruit_explore": ["json", "json_rep", "explore_skills", "explore_skills_rep"],
+    # toute la population : `run --variants json,explore_skills`, puis `cascade`, puis
+    # `report --variants complet` (les cascades se rejouent sans appel)
+    "complet": ["json", "explore_skills", "cascade_rejet", "cascade_serre"],
 }
 
 
@@ -318,14 +333,22 @@ def build_sample(
     n_samples: int,
     seed: int,
     exclude: pl.DataFrame | None = None,
+    population: str = "holdout",
 ) -> pl.DataFrame:
-    """Paires mises de côté, stratifiées sur le run de référence, avec leur poids.
+    """Paires stratifiées sur le run de référence, avec leur poids.
 
     `reference` est le parquet du run complet (mode `json`) ; ses verdicts sont gardés
     dans les colonnes `reference_*` pour mesurer le bruit d'un run à l'autre.
     `exclude` : paires d'un tirage précédent, écartées pour en tirer un second
     disjoint (confirmation). Le poids reste rapporté à la strate entière : un tirage
     au hasard dans le reste est encore un tirage au hasard dans la strate.
+
+    `population` : `holdout`, la partie mise de côté par les conventions (par défaut) ;
+    `all`, toutes les paires, découverte comprise. Ne convient qu'aux variantes qui ne
+    lisent aucune convention tirée de la partie découverte (aucune ne le fait à ce
+    jour : les fiches et les skills viennent des consignes SIRENE et des notices).
+    La colonne `part` (`holdout` / `decouverte`) permet de comparer les deux parties.
+    `n_samples` ≤ 0 : toutes les paires de la population, poids 1.
     """
     ref = reference.select(
         "libelle",
@@ -338,10 +361,18 @@ def build_sample(
         pl.col("match_verifier_p_match").alias("reference_p_match"),
         pl.col("match_verifier_duration_s").alias("reference_duration_s"),
     )
-    holdout = pairs.filter(
-        pl.col("libelle").map_elements(is_holdout, return_dtype=pl.Boolean)
-    ).join(ref, on=KEY, how="inner")
-    gap = (pl.col("reference_match_score") - pl.col("reference_alternative_score")).abs()
+    if population not in POPULATIONS:
+        raise ValueError(f"population inconnue : {population!r} (connues : {POPULATIONS})")
+    holdout = pairs.with_columns(
+        pl.when(pl.col("libelle").map_elements(is_holdout, return_dtype=pl.Boolean))
+        .then(pl.lit("holdout"))
+        .otherwise(pl.lit("decouverte"))
+        .alias("part")
+    )
+    if population == "holdout":
+        holdout = holdout.filter(pl.col("part") == "holdout")
+    holdout = holdout.join(ref, on=KEY, how="inner")
+    gap =(pl.col("reference_match_score") - pl.col("reference_alternative_score")).abs()
     holdout = holdout.with_columns(
         pl.when(gap < ALTERNATIVE_WINS_MARGIN)
         .then(pl.lit("serre"))
@@ -357,7 +388,7 @@ def build_sample(
         size = len(group)
         if exclude is not None:
             group = group.join(exclude.select(KEY), on=KEY, how="anti")
-        n = min(per_stratum, len(group))
+        n = len(group) if n_samples <= 0 else min(per_stratum, len(group))
         parts.append(
             group.sample(n=n, seed=seed).with_columns(
                 pl.lit(size / n if n else 0.0).alias("weight"),
@@ -598,7 +629,10 @@ async def run_variants(
 
 def collect(run_dir: str, sample: pl.DataFrame, variants: list[str]) -> pl.DataFrame:
     """Une ligne par (paire, variante), référence comprise, avec strate et poids."""
-    base = sample.select(*KEY, "expected_match", "stratum", "weight")
+    # `part` : absente des échantillons tirés avant l'option --population
+    base = sample.select(
+        *KEY, "expected_match", "stratum", "weight", *(["part"] if "part" in sample.columns else [])
+    )
     frames = [
         sample.select(
             *KEY,
@@ -670,6 +704,13 @@ def variant_metrics(df: pl.DataFrame, weighted: bool) -> dict:
         "n": len(df),
         "error_recall": _weighted_rate(df, rejected, error),
         "false_rejection_rate": _weighted_rate(df, rejected, ~error),
+        # part des codes signalés (rejetés), et part des signalements qui portent sur
+        # une vraie erreur
+        "flag_rate": _weighted_rate(df, rejected, pl.lit(True)),
+        "flag_precision": _weighted_rate(df, error, rejected),
+        "verdict_accuracy": _weighted_rate(
+            df, pl.col("verdict") == pl.col("expected_match"), pl.lit(True)
+        ),
         "alternative_recovers_expected": _weighted_rate(
             recovered, pl.col("recovered"), pl.lit(True)
         )
@@ -721,6 +762,81 @@ def paired_changes(df: pl.DataFrame, variant: str, against: str) -> dict:
     }
 
 
+BOOTSTRAP_METRICS = ("error_recall", "false_rejection_rate", "flag_precision", "verdict_accuracy")
+
+
+def paired_bootstrap(
+    df: pl.DataFrame,
+    variant: str,
+    against: str,
+    draws: int = BOOTSTRAP_DRAWS,
+    level: float = BOOTSTRAP_LEVEL,
+    seed: int = 0,
+) -> dict:
+    """Écart `variant` − `against` sur les paires jugées par les deux, avec un
+    intervalle de confiance par bootstrap apparié.
+
+    Chaque tirage rééchantillonne les paires avec remise, strate par strate (les poids
+    restent ceux du tirage) ; les deux variantes sont mesurées sur les mêmes paires
+    tirées, si bien que l'intervalle ne porte que sur l'écart, pas sur le niveau commun.
+    L'intervalle est celui des percentiles. Il mesure l'incertitude due à l'échantillon
+    de paires, pas le bruit d'un run à l'autre (cf. les variantes `_rep`).
+    """
+    import numpy as np
+
+    a = df.filter(pl.col("variant") == against).select(*KEY, pl.col("verdict").alias("a"))
+    j = (
+        df.filter(pl.col("variant") == variant)
+        .select(*KEY, "expected_match", "stratum", "weight", pl.col("verdict").alias("b"))
+        .join(a, on=KEY, how="inner")
+    )
+    if not len(j):
+        return {}
+    rng = np.random.default_rng(seed)
+    # counts[d, i] : nombre de fois où la paire i est tirée au tirage d
+    counts = np.zeros((draws, len(j)))
+    strata = j["stratum"].to_numpy()
+    for s in np.unique(strata):
+        idx = np.flatnonzero(strata == s)
+        counts[:, idx] = rng.multinomial(len(idx), np.full(len(idx), 1 / len(idx)), size=draws)
+    w = j["weight"].to_numpy().astype(float)
+    err = ~j["expected_match"].to_numpy()
+
+    def rates(verdict: np.ndarray, c: np.ndarray) -> dict[str, np.ndarray]:
+        rej = ~verdict
+        cw = c * w
+
+        def ratio(num: np.ndarray, den: np.ndarray) -> np.ndarray:
+            d = cw @ den.astype(float)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                return (cw @ (num & den).astype(float)) / d
+
+        ones = np.ones(len(j), dtype=bool)
+        return {
+            "error_recall": ratio(rej, err),
+            "false_rejection_rate": ratio(rej, ~err),
+            "flag_precision": ratio(err, rej),
+            "verdict_accuracy": ratio(verdict == ~err, ones),
+        }
+
+    va, vb = j["a"].to_numpy(), j["b"].to_numpy()
+    point_a, point_b = rates(va, np.ones((1, len(j)))), rates(vb, np.ones((1, len(j))))
+    boot_a, boot_b = rates(va, counts), rates(vb, counts)
+    lo, hi = (1 - level) / 2, 1 - (1 - level) / 2
+    out = {"n": len(j), "level": level, "draws": draws}
+    for m in BOOTSTRAP_METRICS:
+        diff = boot_b[m] - boot_a[m]
+        diff = diff[~np.isnan(diff)]
+        out[m] = {
+            "against": float(point_a[m][0]),
+            "variant": float(point_b[m][0]),
+            "diff": float(point_b[m][0] - point_a[m][0]),
+            "ci_low": float(np.quantile(diff, lo)) if len(diff) else float("nan"),
+            "ci_high": float(np.quantile(diff, hi)) if len(diff) else float("nan"),
+        }
+    return out
+
+
 def summarize(df: pl.DataFrame, variants: list[str], fiches: pl.DataFrame | None = None) -> dict:
     order = [REFERENCE, *variants]
     summary = {"variants": {}, "changes": {}, "sweeps": {}, "relevance": {}}
@@ -736,9 +852,37 @@ def summarize(df: pl.DataFrame, variants: list[str], fiches: pl.DataFrame | None
                 if len(part.filter(pl.col("stratum") == s))
             },
         }
+    parts = (
+        [p for p in PARTS if (df["part"] == p).any()] if "part" in df.columns else []
+    )
+    if len(parts) > 1:
+        summary["by_part"] = {
+            variant: {
+                p: variant_metrics(
+                    df.filter((pl.col("variant") == variant) & (pl.col("part") == p)),
+                    weighted=True,
+                )
+                for p in parts
+            }
+            for variant in order
+            if variant in summary["variants"]
+        }
+    summary["bootstrap"] = {}
+    for variant, against in BOOTSTRAP_PAIRS:
+        if variant in summary["variants"] and against in summary["variants"]:
+            name = f"{variant}_vs_{against}"
+            summary["bootstrap"][name] = {"all": paired_bootstrap(df, variant, against)}
+            for p in parts if len(parts) > 1 else []:
+                summary["bootstrap"][name][p] = paired_bootstrap(
+                    df.filter(pl.col("part") == p), variant, against
+                )
     for variant in variants:
         if variant != "json" and variant in summary["variants"]:
             summary["changes"][f"{variant}_vs_json"] = paired_changes(df, variant, "json")
+    if "cascade_rejet" in summary["variants"] and "explore_skills" in summary["variants"]:
+        summary["changes"]["cascade_rejet_vs_explore_skills"] = paired_changes(
+            df, "cascade_rejet", "explore_skills"
+        )
     if "json" in summary["variants"]:
         summary["changes"]["json_vs_reference"] = paired_changes(df, "json", REFERENCE)
         for variant in variants:
@@ -897,34 +1041,64 @@ def _sec(x) -> str:
     return "—" if x is None or x != x else f"{x:.1f} s"
 
 
+_BOOTSTRAP_LABELS = {
+    "error_recall": "Rappel des erreurs",
+    "false_rejection_rate": "Rejets à tort",
+    "flag_precision": "Précision des signalements",
+    "verdict_accuracy": "Verdicts justes",
+}
+
+
+def _fmt_diff(m: dict) -> str:
+    """« 34,1 % vs 41,0 % : −6,9 [−9,0 ; −4,8] » (écart en points)."""
+
+    def pts(x: float) -> str:
+        return "—" if x != x else f"{100 * x:+.1f}"
+
+    return (
+        f"{_pct(m['variant'])} vs {_pct(m['against'])} : {pts(m['diff'])} "
+        f"[{pts(m['ci_low'])} ; {pts(m['ci_high'])}]"
+    )
+
+
 def render_report(summary: dict, sample: pl.DataFrame, run_dir: str) -> str:
     sizes = (
         sample.group_by("stratum")
         .agg(pl.len().alias("n"), pl.col("stratum_size").first())
         .sort("stratum")
     )
+    whole = "part" in sample.columns and (sample["part"] == "decouverte").any()
+    population = (
+        "Toutes les paires (parties découverte et mise de côté)"
+        if whole
+        else "Paires mises de côté (`conventions_naf2008.is_holdout`)"
+    )
     lines = [
         "# MatchVerifier : comparaison de variantes (modes de rendu, fiches de consignes), NAF 2008",
         "",
-        f"Run : `{run_dir}`. Paires mises de côté (`conventions_naf2008.is_holdout`), "
-        "tirage stratifié sur le run de référence. Vérité exacte (même sous-classe). "
+        f"Run : `{run_dir}`. {population}, strates définies sur le run de référence. "
+        "Vérité exacte (même sous-classe). "
         "Méthode : cf. `src.evaluation.compare_verifier_variants`.",
         "",
-        "| Strate | Paires tirées | Taille dans la partie mise de côté |",
+        "| Strate | Paires tirées | Taille dans la population |",
         "|---|---|---|",
         *[f"| {r['stratum']} | {r['n']} | {r['stratum_size']} |" for r in sizes.to_dicts()],
         "",
-        "## Résultats pondérés (ramenés à la partie mise de côté)",
+        "## Résultats pondérés (ramenés à la population)",
         "",
-        "| Variante | Rappel des erreurs | Rejets à tort | Alternative = humain "
-        "(erreurs détectées) | Durée moyenne | Durée p90 | Appelle get_notices | Second passage "
-        "| Fiche montrée | Appel partagé |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "Codes signalés : part des codes rejetés. Précision des signalements : part des "
+        "rejets qui portent sur une vraie erreur.",
+        "",
+        "| Variante | Rappel des erreurs | Rejets à tort | Codes signalés | Précision des "
+        "signalements | Alternative = humain (erreurs détectées) | Durée moyenne | Durée p90 "
+        "| Appelle get_notices | Second passage | Fiche montrée | Appel partagé |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for variant, m in summary["variants"].items():
         w = m["weighted"]
         lines.append(
             f"| {variant} | {_pct(w['error_recall'])} | {_pct(w['false_rejection_rate'])} | "
+            f"{_pct(w.get('flag_rate'))} | {_pct(w.get('flag_precision'))} | "
             f"{_pct(w['alternative_recovers_expected'])} | {_sec(w['duration_mean_s'])} | "
             f"{_sec(w['duration_p90_s'])} | {_pct(w.get('notice_read_rate'))} | "
             f"{_pct(w.get('second_pass_rate'))} | {_pct(w.get('guideline_shown_rate'))} | "
@@ -971,6 +1145,49 @@ def render_report(summary: dict, sample: pl.DataFrame, run_dir: str) -> str:
         lines.append(
             f"| {name} | {c['n']} | {c['changed']} | {c['fixed']} | {c['broken']} | {per} |"
         )
+    if summary.get("bootstrap"):
+        level = next(iter(summary["bootstrap"].values()))["all"].get("level", BOOTSTRAP_LEVEL)
+        lines += [
+            "",
+            f"## Écarts entre variantes, intervalle de confiance à {level:.0%} (bootstrap "
+            "apparié)",
+            "",
+            "Écart = première variante − seconde, en points, sur les paires jugées par les "
+            f"deux ; {BOOTSTRAP_DRAWS} tirages des paires avec remise, strate par strate. "
+            "L'intervalle couvre l'incertitude due au choix des paires, pas le bruit d'un "
+            "run à l'autre.",
+            "",
+            "| Comparaison | Partie | Paires | "
+            + " | ".join(_BOOTSTRAP_LABELS[m] for m in BOOTSTRAP_METRICS)
+            + " |",
+            "|---|---|---|" + "---|" * len(BOOTSTRAP_METRICS),
+        ]
+        for name, by_part in summary["bootstrap"].items():
+            for part, b in by_part.items():
+                if not b:
+                    continue
+                cells = " | ".join(_fmt_diff(b[m]) for m in BOOTSTRAP_METRICS)
+                lines.append(f"| {name} | {part} | {b['n']} | {cells} |")
+    if summary.get("by_part"):
+        lines += [
+            "",
+            "## Par partie : découverte et mise de côté",
+            "",
+            "Aucune variante ne lit de convention tirée de la partie découverte. Un écart "
+            "net en faveur de la découverte signalerait que les skills ont été écrits en "
+            "regardant ses libellés.",
+            "",
+            "| Variante | Partie | Paires | Rappel des erreurs | Rejets à tort | Précision des "
+            "signalements | Verdicts justes |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        for variant, by_part in summary["by_part"].items():
+            for part, m in by_part.items():
+                lines.append(
+                    f"| {variant} | {part} | {m['n']} | {_pct(m['error_recall'])} | "
+                    f"{_pct(m['false_rejection_rate'])} | {_pct(m.get('flag_precision'))} | "
+                    f"{_pct(m.get('verdict_accuracy'))} |"
+                )
     if summary.get("sweeps"):
         lines += [
             "",
@@ -1066,7 +1283,15 @@ def main() -> None:
     run_p.add_argument("--pairs", default=DEFAULT_PAIRS)
     run_p.add_argument("--reference", default=DEFAULT_RESULTS)
     run_p.add_argument("--output", default=DEFAULT_OUTPUT)
-    run_p.add_argument("--n-samples", type=int, default=300)
+    run_p.add_argument(
+        "--n-samples", type=int, default=300, help="0 : toutes les paires de la population"
+    )
+    run_p.add_argument(
+        "--population",
+        choices=POPULATIONS,
+        default="holdout",
+        help="holdout : partie mise de côté par les conventions ; all : toutes les paires",
+    )
     run_p.add_argument("--seed", type=int, default=0)
     run_p.add_argument(
         "--exclude-sample",
@@ -1145,7 +1370,12 @@ def main() -> None:
         )
         exclude = pl.read_parquet(args.exclude_sample) if args.exclude_sample else None
         sample = build_sample(
-            pairs, pl.read_parquet(args.reference), args.n_samples, args.seed, exclude
+            pairs,
+            pl.read_parquet(args.reference),
+            args.n_samples,
+            args.seed,
+            exclude,
+            population=args.population,
         )
         sample.write_parquet(sample_path)
     logger.info(

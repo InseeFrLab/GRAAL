@@ -25,6 +25,7 @@ from src.agents.closers.match_verifier import (  # noqa: E402
 )
 from src.evaluation.compare_verifier_variants import (  # noqa: E402
     build_sample,
+    paired_bootstrap,
     paired_changes,
     variant_metrics,
 )
@@ -178,6 +179,34 @@ def test_p_match_read_in_xml_tool_call():
     ]
     p = p_match_from_token_logprobs(tokens)
     assert p is not None and p < 0.2
+
+
+def test_build_sample_whole_population_keeps_both_parts(monkeypatch):
+    import src.evaluation.compare_verifier_variants as cvv
+
+    # Un libellé sur deux mis de côté ; population entière, sans tirage.
+    monkeypatch.setattr(cvv, "is_holdout", lambda libelle: int(libelle.split()[-1]) % 2 == 0)
+    pairs, reference = _pairs_and_reference()
+    sample = build_sample(pairs, reference, n_samples=0, seed=0, population="all")
+    assert len(sample) == len(pairs)
+    assert set(sample["weight"]) == {1.0}
+    holdout_only = build_sample(pairs, reference, n_samples=0, seed=0)
+    assert set(holdout_only["part"]) <= {"holdout"}
+    assert len(holdout_only) == int((sample["part"] == "holdout").sum())
+
+
+def test_paired_bootstrap_point_estimates_and_interval():
+    b = paired_bootstrap(_results(), "tool_verdict", "json", draws=200)
+    # json : l'erreur acceptée (rappel 0), aucun rejet ; tool_verdict : rappel 1,
+    # un rejet à tort sur deux codes justes.
+    assert b["n"] == 3
+    assert (b["error_recall"]["against"], b["error_recall"]["variant"]) == (0.0, 1.0)
+    assert b["false_rejection_rate"]["diff"] == 0.5
+    m = b["false_rejection_rate"]
+    assert m["ci_low"] <= m["diff"] <= m["ci_high"]
+    # Mêmes verdicts des deux côtés : écart nul, intervalle réduit à zéro.
+    same = paired_bootstrap(_results(), "json", "json", draws=50)
+    assert same["verdict_accuracy"]["ci_low"] == same["verdict_accuracy"]["ci_high"] == 0.0
 
 
 def test_build_sample_excludes_previous_draw(monkeypatch):
