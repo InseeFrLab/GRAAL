@@ -222,6 +222,21 @@ voit jamais la suite. La durée cumule les deux appels quand la ligne est repris
     perd 6 à 8 points.
   - Une partie de ces « erreurs » de la grille sont des étiquettes discutables (famille B,
     section 00). Seule une relecture dira combien.
+- **Le coût de `cascade_rejet` par rapport à `explore_skills` seul porte sur le rappel.**
+  - Les codes faux que `json` accepte ne sont jamais relus par `explore_skills`, qui en
+    aurait rejeté une partie. C'est le prix de la cascade, en plus des erreurs que
+    `explore_skills` réaccepte et qu'il réaccepterait aussi seul.
+  - Sur la grille, le rappel passe de 41,0 % à 34,1 % (tirage 1) et de 37,6 % à 28,3 %
+    (tirage 2) : 7 à 9 points perdus. L'écart va dans le même sens sur les deux tirages
+    et dépasse le bruit d'`explore_skills` rejoué.
+  - Sur la triple annotation, la cascade accepte 10 des 12 codes jugés faux par les trois
+    annotateurs, contre 7 pour `explore_skills` seul : 3 de plus, sur un effectif trop
+    petit pour conclure.
+  - En échange, par rapport à `explore_skills` seul :
+    - rejets à tort : 4,3 % au lieu de 6,4 % (tirage 1), 1,9 % au lieu de 3,5 % (tirage 2) ;
+    - précision des signalements : 70 % au lieu de 66 %, 82 % au lieu de 77 % ;
+    - accord avec la majorité sur la triple annotation : 91,3 % au lieu de 89,1 % ;
+    - durée : 4,7 s par ligne au lieu de 6,8 s.
 - **`cascade_serre` ne fait pas mieux que `explore_skills` seul.** Il reprend plus de la
   moitié des lignes de la grille, si bien qu'il coûte autant, voire plus, pour des
   résultats équivalents.
