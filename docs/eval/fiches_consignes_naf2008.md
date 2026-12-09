@@ -6,6 +6,19 @@ soumis au secret statistique. Les sorties détaillées restent en local, sous `d
 
 ## En bref
 
+> **Mise à jour du 9 décembre (section 0000) : `json` et `explore_skills` sur les 6 732
+> paires, avec intervalles de confiance.**
+> - Les conclusions des deux tirages de 300 paires se confirment sur toute la population,
+>   avec des intervalles étroits.
+> - `explore_skills` fait mieux que `json` sur tous les critères : verdicts justes +2,1
+>   points [+1,5 ; +2,8], rejets à tort −2,1 points, précision des signalements +9 points.
+> - Par rapport à `explore_skills` seul, la cascade `cascade_rejet` perd **8,9 points de
+>   rappel des erreurs [−10,4 ; −7,5]** et gagne 1,8 point sur les rejets à tort
+>   [−2,2 ; −1,5], pour 4,6 s par ligne au lieu de 7,2 s.
+> - Aucun signe que les skills aient été écrits en regardant la partie découverte : tous
+>   les modes, `json` et le run de référence compris, font un peu moins bien sur la
+>   découverte que sur la partie mise de côté.
+
 > **Mise à jour du 5 décembre (section 000) : le mode `explore` avec skills fonctionne.**
 > - Le modèle navigue dans les notices, cherche dans les consignes et charge des skills de
 >   codage tirés des fiches.
@@ -81,6 +94,97 @@ Sur `qwen4-35b-moe` :
    malgré la sortie structurée, et le vérificateur par défaut plantait (`MaxTurnsExceeded`).
    `tool_choice="none"` en modes `json` et `second_pass` rétablit le comportement attendu
    (commit c498064).
+
+## 0000. Toute la population : 6 732 paires, avec intervalles de confiance (9 décembre)
+
+**Pourquoi.** Les tirages de 300 paires ne comptent qu'une centaine d'erreurs chacun, et
+leurs écarts n'avaient pas d'intervalle de confiance. La partie découverte (70 % des
+libellés) n'avait servi qu'à tirer les conventions candidates, qu'aucune variante ne lit :
+les fiches et les skills viennent des consignes SIRENE et des notices. Elle peut donc
+servir à mesurer `explore_skills`.
+
+**Protocole.**
+- `json` et `explore_skills` sur les 6 732 paires de la campagne 2024 : 1 359 erreurs,
+  4 344 codes justes, 1 029 serrés (strates du run de référence). Pas de tirage, poids 1.
+- Les deux cascades sont rejouées sans appel depuis ces deux runs : `cascade_rejet`
+  reprend 13,6 % des lignes, `cascade_serre` 40 %.
+- Écarts entre variantes : bootstrap apparié, stratifié, 2 000 tirages, intervalle à
+  95 %. Il couvre l'incertitude due au choix des paires, pas le bruit d'un run à l'autre
+  (4,6 % des verdicts changent quand on rejoue `explore_skills`, section 000).
+- Vérité exacte : un seul code humain par paire, dont une partie est discutable
+  (section 00).
+- `qwen4-35b-moe`, commit 32238c0 ; 13 381 appels, aucun abandon, environ 2 h 30 à une
+  concurrence de 8.
+
+**Résultats (6 732 paires)**
+
+| Variante | Rappel des erreurs | Rejets à tort | Codes signalés | Précision des signalements | Alternative = humain | Verdicts justes | Durée |
+|---|---|---|---|---|---|---|---|
+| json | 32,7 % | 7,7 % | 13,6 % | 56,9 % | 45,5 % | 78,2 % | 3,5 s |
+| explore_skills | 35,0 % | 5,6 % | 12,6 % | 66,0 % | 55,5 % | 80,3 % | 7,2 s |
+| **cascade_rejet** | 26,1 % | **3,8 %** | 9,1 % | **68,2 %** | 54,2 % | 79,6 % | **4,6 s** |
+| cascade_serre | 33,1 % | 5,2 % | 11,8 % | 66,3 % | 53,8 % | 80,2 % | 7,0 s |
+
+**Écarts, intervalle à 95 %** (en points)
+
+| Comparaison | Rappel des erreurs | Rejets à tort | Précision des signalements | Verdicts justes |
+|---|---|---|---|---|
+| explore_skills − json | +2,4 [+0,4 ; +4,2] | −2,1 [−2,7 ; −1,5] | +9,1 [+6,5 ; +11,7] | +2,1 [+1,5 ; +2,8] |
+| cascade_rejet − json | −6,5 [−7,8 ; −5,4] | −3,9 [−4,4 ; −3,4] | +11,3 [+8,9 ; +13,7] | +1,4 [+0,9 ; +1,9] |
+| **cascade_rejet − explore_skills** | **−8,9 [−10,4 ; −7,5]** | **−1,8 [−2,2 ; −1,5]** | +2,3 [+0,3 ; +4,2] | −0,7 [−1,1 ; −0,3] |
+| cascade_serre − explore_skills | −1,9 [−2,6 ; −1,3] | −0,4 [−0,6 ; −0,2] | +0,3 [−0,5 ; +1,2] | −0,2 [−0,4 ; 0,0] |
+
+**Lecture**
+
+- **`explore_skills` est meilleur que `json` partout.** Les quatre écarts sont nets. Le
+  gain porte surtout sur les rejets à tort et la précision des signalements ; le rappel
+  ne gagne que 2,4 points. Quand il rejette à raison, son alternative est le code humain
+  une fois sur deux (55,5 %, contre 45,5 % pour `json`).
+- **Le coût de la cascade par rapport à `explore_skills` seul est confirmé.**
+  - Rappel : −8,9 points [−10,4 ; −7,5], soit 142 erreurs que `explore_skills` attrape
+    et que la cascade laisse passer, parce que `json` les accepte et qu'elles ne sont
+    jamais reprises.
+  - En échange : 94 rejets à tort de moins (−1,8 point), des signalements un peu plus
+    précis (+2,3 points), et 2,6 s de moins par ligne.
+  - Sur l'étiquette unique, la cascade donne un peu moins de verdicts justes (−0,7 point).
+    Sur la triple annotation, elle s'accordait mieux avec la majorité (91,3 % contre
+    89,1 %, section 000) : les rejets qu'elle lève portent souvent sur des étiquettes
+    discutables.
+- **`cascade_serre` ne vaut pas mieux qu'`explore_skills` seul** : elle reprend 40 % des
+  lignes, coûte presque autant (7,0 s) et perd un peu de rappel.
+- **Les tirages de 300 paires donnaient le bon ordre de grandeur.** Sur la partie mise de
+  côté, le rappel de `json` est de 37,2 %, entre ceux des deux tirages (40,3 % et
+  36,5 %) ; la perte de rappel de la cascade y est de 7,7 points [−10,1 ; −5,4], contre
+  7 à 9 points mesurés sur les tirages.
+
+**Partie découverte et partie mise de côté**
+
+| Variante | Partie | Paires | Rappel des erreurs | Rejets à tort | Précision des signalements | Verdicts justes |
+|---|---|---|---|---|---|---|
+| reference | mise de côté | 1 970 | 52,1 % | 15,8 % | 50,7 % | 76,6 % |
+| reference | découverte | 4 762 | 50,5 % | 16,9 % | 48,0 % | 75,3 % |
+| json | mise de côté | 1 970 | 37,2 % | 7,7 % | 60,2 % | 79,2 % |
+| json | découverte | 4 762 | 30,8 % | 7,7 % | 55,4 % | 77,8 % |
+| explore_skills | mise de côté | 1 970 | 36,3 % | 5,0 % | 69,4 % | 81,1 % |
+| explore_skills | découverte | 4 762 | 34,5 % | 5,9 % | 64,6 % | 80,0 % |
+| cascade_rejet | mise de côté | 1 970 | 28,6 % | 3,4 % | 72,4 % | 80,5 % |
+| cascade_rejet | découverte | 4 762 | 25,1 % | 3,9 % | 66,4 % | 79,3 % |
+
+- Toutes les variantes font un peu moins bien sur la découverte, y compris `json` et le
+  run de référence, qui ne lisent aucun skill. L'écart vient donc des paires, pas des
+  skills. Si les skills avaient été écrits en regardant la découverte, `explore_skills`
+  y ferait mieux.
+- Le gain d'`explore_skills` sur `json` est du même ordre dans les deux parties :
+  verdicts justes +1,8 point [+0,6 ; +3,1] sur la mise de côté, +2,3 [+1,5 ; +3,1] sur la
+  découverte. Le rappel ne gagne que sur la découverte (+3,7 contre −0,9), mais les
+  intervalles se recouvrent.
+- La partie découverte peut donc servir à évaluer les variantes qui ne lisent pas les
+  conventions candidates. Elle reste réservée aux conventions elles-mêmes, qui devront
+  être mesurées sur la partie mise de côté.
+
+**Recommandation inchangée.** `cascade_rejet` pour un tri à relire, où chaque signalement
+coûte du temps d'expert ; `explore_skills` seul pour attraper le plus d'erreurs, au prix
+de 2,6 s de plus par ligne et d'environ 50 % de rejets à tort en plus.
 
 ## 000. Mode `explore` : navigation dans les notices, consignes et skills (5 décembre)
 
@@ -223,6 +327,7 @@ voit jamais la suite. La durée cumule les deux appels quand la ligne est repris
   - Une partie de ces « erreurs » de la grille sont des étiquettes discutables (famille B,
     section 00). Seule une relecture dira combien.
 - **Le coût de `cascade_rejet` par rapport à `explore_skills` seul porte sur le rappel.**
+  - Confirmé sur les 6 732 paires (section 0000) : −8,9 points de rappel [−10,4 ; −7,5].
   - Les codes faux que `json` accepte ne sont jamais relus par `explore_skills`, qui en
     aurait rejeté une partie. C'est le prix de la cascade, en plus des erreurs que
     `explore_skills` réaccepte et qu'il réaccepterait aussi seul.
@@ -755,3 +860,19 @@ NOMENCLATURE=naf2008 uv run -m src.evaluation.compare_verifier_variants run \
 
 Avec `qwen4-35b-moe`, les deux runs complets ont pris environ 1 h en parallèle
 (environ 7 200 appels, concurrence totale de 13, aucun abandon).
+
+Toute la population (section 0000), puis les cascades rejouées sans appel et le rapport
+avec le bootstrap :
+
+```bash
+NOMENCLATURE=naf2008 uv run -m src.evaluation.compare_verifier_variants run \
+  --population all --n-samples 0 --variants json,explore_skills \
+  --output data/eval/verifier_variants_naf2008/population --concurrency 8
+D=data/eval/verifier_variants_naf2008/population/<commit>/qwen4-35b-moe
+NOMENCLATURE=naf2008 uv run -m src.evaluation.compare_verifier_variants cascade --run-dir $D
+NOMENCLATURE=naf2008 uv run -m src.evaluation.compare_verifier_variants report \
+  --run-dir $D --variants complet
+```
+
+Environ 2 h 30 pour 13 381 appels à une concurrence de 8, aucun abandon. Le run se
+reprend avec `--resume` s'il est interrompu.
