@@ -329,7 +329,7 @@ def checkpoint_path(run_dir: str, variant: str) -> str:
 
 def build_sample(
     pairs: pl.DataFrame,
-    reference: pl.DataFrame,
+    reference: pl.DataFrame | None,
     n_samples: int,
     seed: int,
     exclude: pl.DataFrame | None = None,
@@ -350,6 +350,17 @@ def build_sample(
     La colonne `part` (`holdout` / `decouverte`) permet de comparer les deux parties.
     `n_samples` ≤ 0 : toutes les paires de la population, poids 1.
     """
+    if reference is None:
+        # pas de run de référence (jeu jamais passé au vérificateur) : colonnes vides,
+        # strates sur le seul code humain (erreur / juste, pas de `serre`)
+        reference = pairs.select(KEY).with_columns(
+            pl.lit(None, pl.Boolean).alias("match_verifier_verdict"),
+            *(
+                pl.lit(None, pl.Float64).alias(f"match_verifier_{c}")
+                for c in ("match_score", "alternative_score", "p_match", "duration_s")
+            ),
+            pl.lit(None, pl.Utf8).alias("match_verifier_alternative_code"),
+        )
     ref = reference.select(
         "libelle",
         "current_code",
@@ -758,6 +769,7 @@ def collect(run_dir: str, sample: pl.DataFrame, variants: list[str]) -> pl.DataF
     base = sample.select(
         *KEY, "expected_match", "stratum", "weight", *(["part"] if "part" in sample.columns else [])
     )
+    has_reference = sample["reference_verdict"].is_not_null().any()
     frames = [
         sample.select(
             *KEY,
@@ -770,6 +782,8 @@ def collect(run_dir: str, sample: pl.DataFrame, variants: list[str]) -> pl.DataF
             pl.col("reference_duration_s").alias("duration_s"),
         )
     ]
+    if not has_reference:
+        frames = []
     for variant in variants:
         path = checkpoint_path(run_dir, variant)
         if not os.path.exists(path):
@@ -1007,7 +1021,8 @@ def summarize(df: pl.DataFrame, variants: list[str], fiches: pl.DataFrame | None
             df, "cascade_rejet", "explore_skills"
         )
     if "json" in summary["variants"]:
-        summary["changes"]["json_vs_reference"] = paired_changes(df, "json", REFERENCE)
+        if REFERENCE in summary["variants"]:
+            summary["changes"]["json_vs_reference"] = paired_changes(df, "json", REFERENCE)
         for variant in variants:
             if VARIANTS[variant].guideline and variant in summary["variants"]:
                 summary["sweeps"][variant] = threshold_sweep(df, variant)
@@ -1196,6 +1211,10 @@ def render_report(summary: dict, sample: pl.DataFrame, run_dir: str) -> str:
         if whole
         else "Paires mises de côté (`conventions_naf2008.is_holdout`)"
     )
+    if not sample["reference_verdict"].is_not_null().any():
+        population += (
+            " ; jeu sans run de référence : strates sur le seul code humain, pas de strate `serre`"
+        )
     lines = [
         "# MatchVerifier : comparaison de variantes (modes de rendu, fiches de consignes), NAF 2008",
         "",
@@ -1403,7 +1422,11 @@ def main() -> None:
 
     run_p = sub.add_parser("run", help="tirer l'échantillon et faire passer les variantes")
     run_p.add_argument("--pairs", default=DEFAULT_PAIRS)
-    run_p.add_argument("--reference", default=DEFAULT_RESULTS)
+    run_p.add_argument(
+        "--reference",
+        default=DEFAULT_RESULTS,
+        help="run json complet servant aux strates ; « none » : pas de référence",
+    )
     run_p.add_argument("--output", default=DEFAULT_OUTPUT)
     run_p.add_argument(
         "--n-samples", type=int, default=300, help="0 : toutes les paires de la population"
@@ -1501,7 +1524,7 @@ def main() -> None:
         exclude = pl.read_parquet(args.exclude_sample) if args.exclude_sample else None
         sample = build_sample(
             pairs,
-            pl.read_parquet(args.reference),
+            None if args.reference == "none" else pl.read_parquet(args.reference),
             args.n_samples,
             args.seed,
             exclude,

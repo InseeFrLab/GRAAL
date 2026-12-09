@@ -15,9 +15,19 @@ tel quel à src.evaluation.match_verifier_eval :
         --text-column libelle --code-column apet_finale \
         --expected-code-column apet_manual ...
 
+`--rest` : le reste de la campagne, c'est-à-dire les liasses annotées hors du test. Le
+code humain est lu dans l'annotation elle-même (`result`, taxonomie), le libellé dans
+`task.data.libelle_activite_apet` (celui du test, à une exception près sur 269). Les
+annotations annulées ou sans code sont écartées, comme les liasses dont les annotations
+divergent. Attention : ce n'est pas un tirage au hasard comme le test (lots ciblés,
+taux d'erreur de la production plus haut, une partie dans `in-progress`) ; la colonne
+`statut` (`completed` / `in-progress`) et `lot` le permettent de le ventiler.
+
 Usage :
     uv run -m src.evaluation.prepare_naf2008_pairs \
         --output data/eval/naf2008/pairs_test_NAF2008.parquet
+    uv run -m src.evaluation.prepare_naf2008_pairs --rest \
+        --output data/eval/naf2008/pairs_rest_NAF2008.parquet
 """
 
 import argparse
@@ -63,14 +73,84 @@ def load_production_codes(exports_path: str) -> pl.DataFrame:
     return codes
 
 
+def load_annotations(exports_path: str) -> pl.DataFrame:
+    """Une ligne par liasse annotée : libellé, code de production, code humain (sans
+    point), mode de calcul, statut et lot de l'export. Écarte les annotations annulées
+    ou sans code, puis les liasses aux codes humains divergents."""
+    fs = get_file_system()
+    paths = [p for p in fs.find(exports_path) if not p.endswith(".keep")]
+    logger.info(f"Reading {len(paths)} Label Studio exports under {exports_path}")
+
+    def read(path: str) -> dict | None:
+        try:
+            export = json.loads(fs.cat(path))
+            data = export["task"]["data"]
+        except (KeyError, TypeError, json.JSONDecodeError):
+            return None
+        if export.get("was_cancelled"):
+            return None
+        paths_ = [
+            r["value"].get("taxonomy")
+            for r in export.get("result", [])
+            if r.get("type") == "taxonomy"
+        ]
+        code = paths_[0][0][-1] if paths_ and paths_[0] and paths_[0][0] else None
+        return {
+            "liasse_numero": data.get("liasse_numero"),
+            "libelle": data.get("libelle_activite_apet"),
+            "apet_finale": data.get("apet_finale"),
+            "apet_manual": code.replace(".", "") if code else None,
+            "mode_calcul_ape": data.get("mode_calcul_ape"),
+            "statut": path.split("/")[-3],
+            "lot": path.split("/")[-2],
+        }
+
+    with ThreadPoolExecutor(max_workers=32) as pool:
+        rows = [r for r in pool.map(read, paths) if r and r["liasse_numero"]]
+    df = pl.DataFrame(rows, infer_schema_length=None).drop_nulls(
+        ["libelle", "apet_finale", "apet_manual"]
+    )
+    # une liasse peut figurer dans plusieurs exports (instantanés successifs)
+    by_liasse = df.group_by("liasse_numero").agg(
+        pl.col("apet_manual").n_unique().alias("n_codes"),
+        pl.all().exclude("apet_manual").sort_by("statut").first(),
+        pl.col("apet_manual").first(),
+    )
+    divergent = by_liasse.filter(pl.col("n_codes") > 1)
+    if len(divergent):
+        logger.warning(f"{len(divergent)} liasses aux codes humains divergents, écartées")
+    return by_liasse.filter(pl.col("n_codes") == 1).drop("n_codes")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--test-set", default=TEST_PATH)
     parser.add_argument("--exports", default=EXPORTS_PATH)
     parser.add_argument("--output", required=True)
+    parser.add_argument(
+        "--rest", action="store_true", help="les liasses annotées hors du test (cf. docstring)"
+    )
     args = parser.parse_args()
 
     test = load_dataframe(args.test_set)
+    if args.rest:
+        # hors du test par liasse, et par libellé : un libellé du test ne doit pas
+        # revenir ici, pour que ce jeu reste indépendant des réglages faits sur le test
+        pairs = (
+            load_annotations(args.exports)
+            .join(test.select("liasse_numero"), on="liasse_numero", how="anti")
+            .join(
+                test.select(pl.col("text_description").alias("libelle")).unique(),
+                on="libelle",
+                how="anti",
+            )
+        )
+        logger.info(
+            f"{len(pairs)} liasses hors du test ; accord production / humain : "
+            f"{(pairs['apet_finale'] == pairs['apet_manual']).mean():.1%}"
+        )
+        _write(pairs, args.output)
+        return 0
     codes = load_production_codes(args.exports)
     pairs = (
         test.join(codes, on="liasse_numero", how="left")
@@ -85,14 +165,18 @@ def main() -> int:
         f"{len(pairs)} lignes ; accord production / humain : "
         f"{(pairs['apet_finale'] == pairs['apet_manual']).mean():.1%}"
     )
+    _write(pairs, args.output)
+    return 0
+
+
+def _write(pairs: pl.DataFrame, output: str) -> None:
     with (
-        get_file_system().open(args.output, "wb")
-        if args.output.startswith("projet-")
-        else open(args.output, "wb") as f
+        get_file_system().open(output, "wb")
+        if output.startswith("projet-")
+        else open(output, "wb") as f
     ):
         pairs.write_parquet(f)
-    logger.info(f"Écrit : {args.output}")
-    return 0
+    logger.info(f"Écrit : {output}")
 
 
 if __name__ == "__main__":

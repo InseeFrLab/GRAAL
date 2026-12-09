@@ -196,6 +196,15 @@ def test_build_sample_whole_population_keeps_both_parts(monkeypatch):
     assert len(holdout_only) == int((sample["part"] == "holdout").sum())
 
 
+def test_build_sample_without_reference_strata_on_human_code():
+    pairs, _ = _pairs_and_reference()
+    sample = build_sample(pairs, None, n_samples=0, seed=0, population="all")
+    assert len(sample) == len(pairs)
+    # pas de score de référence : ni `serre`, ni verdict de référence
+    assert dict(sample.group_by("stratum").len().iter_rows()) == {"erreur": 15, "juste": 15}
+    assert sample["reference_verdict"].is_null().all()
+
+
 def test_paired_bootstrap_point_estimates_and_interval():
     b = paired_bootstrap(_results(), "tool_verdict", "json", draws=200)
     # json : l'erreur acceptée (rappel 0), aucun rejet ; tool_verdict : rappel 1,
