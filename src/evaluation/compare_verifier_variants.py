@@ -372,7 +372,7 @@ def build_sample(
     if population == "holdout":
         holdout = holdout.filter(pl.col("part") == "holdout")
     holdout = holdout.join(ref, on=KEY, how="inner")
-    gap =(pl.col("reference_match_score") - pl.col("reference_alternative_score")).abs()
+    gap = (pl.col("reference_match_score") - pl.col("reference_alternative_score")).abs()
     holdout = holdout.with_columns(
         pl.when(gap < ALTERNATIVE_WINS_MARGIN)
         .then(pl.lit("serre"))
@@ -478,6 +478,131 @@ def replay_cascade(run_dir: str, variant: str) -> dict:
         for row in out:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
     return {"rows": len(out), "escalated": escalated, "missing": missing}
+
+
+# Déclencheurs balayés par `cascade-sweep` : `json` rejette, ou accepte avec un
+# `p_match` sous le seuil (quasi binaire : seuils en échelle log), ou avec un écart de
+# scores (code jugé − alternative) sous le seuil ; `serre` correspond à l'écart 20.
+SWEEP_P_MATCH = (0.9, 0.99, 0.999, 0.9999, 0.99999)
+SWEEP_GAP = (0, 5, 10, 15, 20, 30, 40)
+SWEEP_FILENAME = "cascade_sweep.md"
+
+
+def cascade_sweep_rows(run_dir: str, slow: str = "explore_skills") -> pl.DataFrame:
+    """Une ligne par (paire, déclencheur) : le verdict qu'aurait rendu la cascade `json`
+    puis `slow` avec ce déclencheur, rejoué sans appel depuis les deux checkpoints.
+
+    Variantes produites : `json`, `slow`, `rejet` (= cascade_rejet), `p<seuil`,
+    `ecart<seuil`. Durée : `json`, plus `slow` quand la ligne est reprise."""
+    cols = ["verdict", "match_score", "alternative_score", "p_match", "duration_s"]
+    fast = pl.read_ndjson(checkpoint_path(run_dir, "json"), infer_schema_length=None).select(
+        *KEY, *cols, "alternative_code"
+    )
+    second = pl.read_ndjson(checkpoint_path(run_dir, slow), infer_schema_length=None).select(
+        *KEY,
+        *(pl.col(c).alias(f"slow_{c}") for c in ("verdict", "duration_s", "alternative_code")),
+    )
+    j = fast.join(second, on=KEY, how="inner")
+    gap = pl.col("match_score") - pl.col("alternative_score")
+    rules: dict[str, pl.Expr] = {"rejet": pl.lit(False)}
+    rules |= {f"p<{t}": pl.col("p_match") < t for t in SWEEP_P_MATCH}
+    rules |= {f"ecart<{g}": gap < g for g in SWEEP_GAP}
+    frames = [
+        j.select(
+            *KEY,
+            pl.lit("json").alias("variant"),
+            "verdict",
+            "alternative_code",
+            "duration_s",
+            pl.lit(False).alias("escalated"),
+        ),
+        j.select(
+            *KEY,
+            pl.lit(slow).alias("variant"),
+            pl.col("slow_verdict").alias("verdict"),
+            pl.col("slow_alternative_code").alias("alternative_code"),
+            (pl.col("slow_duration_s")).alias("duration_s"),
+            pl.lit(True).alias("escalated"),
+        ),
+    ]
+    for name, extra in rules.items():
+        up = ~pl.col("verdict") | extra
+        frames.append(
+            j.select(
+                *KEY,
+                pl.lit(name).alias("variant"),
+                pl.when(up)
+                .then(pl.col("slow_verdict"))
+                .otherwise(pl.col("verdict"))
+                .alias("verdict"),
+                pl.when(up)
+                .then(pl.col("slow_alternative_code"))
+                .otherwise(pl.col("alternative_code"))
+                .alias("alternative_code"),
+                (
+                    pl.col("duration_s")
+                    + pl.when(up).then(pl.col("slow_duration_s")).otherwise(0.0)
+                ).alias("duration_s"),
+                up.alias("escalated"),
+            )
+        )
+    return pl.concat(frames, how="diagonal_relaxed")
+
+
+def cascade_sweep(run_dir: str, slow: str = "explore_skills", draws: int = 1000) -> str:
+    """Balaye les déclencheurs de la cascade (cf. cascade_sweep_rows), écrit
+    cascade_sweep.md (agrégé) et renvoie son texte. Chaque déclencheur est comparé à
+    `slow` seul par bootstrap apparié."""
+    sample = pl.read_parquet(os.path.join(run_dir, SAMPLE_FILENAME))
+    base = sample.select(*KEY, "expected_match", "stratum", "weight")
+    df = cascade_sweep_rows(run_dir, slow).join(base, on=KEY, how="inner")
+    names = list(dict.fromkeys(df["variant"].to_list()))
+    lines = [
+        "# Cascade : balayage du déclencheur (rejoué sans appel)",
+        "",
+        f"Run : `{run_dir}`. `json` partout, `{slow}` quand le déclencheur se lève. "
+        "`rejet` : `json` rejette (= `cascade_rejet`) ; `p<s` : rejette, ou accepte avec "
+        "`p_match` < s ; `ecart<g` : rejette, ou accepte avec un écart de scores (code jugé "
+        "− alternative) < g (`ecart<20` = `cascade_serre`). Écarts à "
+        f"`{slow}` seul : bootstrap apparié, {draws} tirages, intervalle à "
+        f"{BOOTSTRAP_LEVEL:.0%}.",
+        "",
+        "| Déclencheur | Reprises | Durée moyenne | Rappel des erreurs | Rejets à tort | "
+        f"Précision des signalements | Verdicts justes | Rappel − {slow} | "
+        f"Rejets à tort − {slow} |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    out = {}
+    for name in names:
+        part = df.filter(pl.col("variant") == name)
+        m = variant_metrics(part, weighted=True)
+        m["escalated_rate"] = float(part["escalated"].mean())
+        b = paired_bootstrap(df, name, slow, draws=draws) if name != slow else {}
+        out[name] = {"metrics": m, "bootstrap": b}
+
+        def ci(key: str) -> str:
+            if not b:
+                return "—"
+            x = b[key]
+            return f"{100 * x['diff']:+.1f} [{100 * x['ci_low']:+.1f} ; {100 * x['ci_high']:+.1f}]"
+
+        lines.append(
+            f"| {name} | {_pct(m['escalated_rate'])} | {_sec(m['duration_mean_s'])} | "
+            f"{_pct(m['error_recall'])} | {_pct(m['false_rejection_rate'])} | "
+            f"{_pct(m['flag_precision'])} | {_pct(m['verdict_accuracy'])} | "
+            f"{ci('error_recall')} | {ci('false_rejection_rate')} |"
+        )
+    lines += [
+        "",
+        "_Version agrégée, sans aucun libellé (données soumises au secret statistique)._",
+        "",
+    ]
+    text = "\n".join(lines)
+    with open(os.path.join(run_dir, SWEEP_FILENAME), "w", encoding="utf-8") as f:
+        f.write(text)
+    with open(os.path.join(run_dir, "cascade_sweep.json"), "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=2, default=float)
+    return text
 
 
 async def run_variants(
@@ -852,9 +977,7 @@ def summarize(df: pl.DataFrame, variants: list[str], fiches: pl.DataFrame | None
                 if len(part.filter(pl.col("stratum") == s))
             },
         }
-    parts = (
-        [p for p in PARTS if (df["part"] == p).any()] if "part" in df.columns else []
-    )
+    parts = [p for p in PARTS if (df["part"] == p).any()] if "part" in df.columns else []
     if len(parts) > 1:
         summary["by_part"] = {
             variant: {
@@ -1149,8 +1272,7 @@ def render_report(summary: dict, sample: pl.DataFrame, run_dir: str) -> str:
         level = next(iter(summary["bootstrap"].values()))["all"].get("level", BOOTSTRAP_LEVEL)
         lines += [
             "",
-            f"## Écarts entre variantes, intervalle de confiance à {level:.0%} (bootstrap "
-            "apparié)",
+            f"## Écarts entre variantes, intervalle de confiance à {level:.0%} (bootstrap apparié)",
             "",
             "Écart = première variante − seconde, en points, sur les paires jugées par les "
             f"deux ; {BOOTSTRAP_DRAWS} tirages des paires avec remise, strate par strate. "
@@ -1324,7 +1446,15 @@ def main() -> None:
     cas_p.add_argument("--run-dir", required=True)
     cas_p.add_argument("--variants", default="cascade_rejet,cascade_serre")
 
+    sw_p = sub.add_parser("cascade-sweep", help="balayer le déclencheur de la cascade, sans appel")
+    sw_p.add_argument("--run-dir", required=True)
+    sw_p.add_argument("--slow", default="explore_skills")
+    sw_p.add_argument("--draws", type=int, default=1000)
+
     args = parser.parse_args()
+    if args.command == "cascade-sweep":
+        print(cascade_sweep(args.run_dir, args.slow, args.draws))
+        return
     try:
         variants = expand_variants(args.variants)
     except ValueError as e:

@@ -25,6 +25,7 @@ from src.agents.closers.match_verifier import (  # noqa: E402
 )
 from src.evaluation.compare_verifier_variants import (  # noqa: E402
     build_sample,
+    cascade_sweep_rows,
     paired_bootstrap,
     paired_changes,
     variant_metrics,
@@ -235,3 +236,60 @@ def test_assessment_model_default_is_unchanged_and_strict_differs():
     assert list(strict["properties"]) == list(base["properties"])
     assert strict["properties"]["is_match"] != base["properties"]["is_match"]
     assert "au moins aussi bien" in strict["properties"]["is_match"]["description"]
+
+
+def test_cascade_sweep_rows_escalates_rejections_and_doubtful_accepts(tmp_path):
+    import json
+
+    key = {"current_code": "0111Z", "expected_code": "0111Z"}
+    # a : json rejette ; b : json accepte, p_match 0,95 ; c : json accepte, sûr
+    fast = [
+        {
+            "libelle": "a",
+            **key,
+            "verdict": False,
+            "match_score": 30,
+            "alternative_score": 80,
+            "p_match": 0.01,
+            "duration_s": 1.0,
+            "alternative_code": "0112Z",
+        },
+        {
+            "libelle": "b",
+            **key,
+            "verdict": True,
+            "match_score": 70,
+            "alternative_score": 60,
+            "p_match": 0.95,
+            "duration_s": 1.0,
+            "alternative_code": "0112Z",
+        },
+        {
+            "libelle": "c",
+            **key,
+            "verdict": True,
+            "match_score": 90,
+            "alternative_score": 10,
+            "p_match": 0.99999,
+            "duration_s": 1.0,
+            "alternative_code": "0112Z",
+        },
+    ]
+    slow = [{**r, "verdict": not r["verdict"], "duration_s": 5.0} for r in fast]
+    for name, rows in (("json", fast), ("explore_skills", slow)):
+        with open(tmp_path / f"{name}.checkpoint.jsonl", "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
+    df = cascade_sweep_rows(str(tmp_path))
+
+    def escalated(variant):
+        part = df.filter(pl.col("variant") == variant).sort("libelle")
+        return part["escalated"].to_list(), part["duration_s"].to_list()
+
+    assert escalated("rejet") == ([True, False, False], [6.0, 1.0, 1.0])
+    assert escalated("p<0.99")[0] == [True, True, False]
+    # écart b = 10 : repris sous 15, pas sous 10
+    assert escalated("ecart<15")[0] == [True, True, False]
+    assert escalated("ecart<10")[0] == [True, False, False]
+    # la ligne reprise prend le verdict du second vérificateur
+    rejet = df.filter(pl.col("variant") == "rejet").sort("libelle")["verdict"].to_list()
+    assert rejet == [True, True, True]

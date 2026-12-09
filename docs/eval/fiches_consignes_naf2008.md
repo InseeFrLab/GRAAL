@@ -18,6 +18,10 @@ soumis au secret statistique. Les sorties détaillées restent en local, sous `d
 > - Aucun signe que les skills aient été écrits en regardant la partie découverte : tous
 >   les modes, `json` et le run de référence compris, font un peu moins bien sur la
 >   découverte que sur la partie mise de côté.
+> - **Déclencheur de la cascade** : reprendre aussi les codes que `json` accepte avec un
+>   `p_match` sous 0,99 (20 % de reprises au lieu de 14 %) divise par deux la perte de
+>   rappel face à `explore_skills` seul (−4,5 points au lieu de −8,9), pour 0,7 s de plus
+>   par ligne et 0,9 point de rejets à tort en plus.
 
 > **Mise à jour du 5 décembre (section 000) : le mode `explore` avec skills fonctionne.**
 > - Le modèle navigue dans les notices, cherche dans les consignes et charge des skills de
@@ -182,9 +186,77 @@ servir à mesurer `explore_skills`.
   conventions candidates. Elle reste réservée aux conventions elles-mêmes, qui devront
   être mesurées sur la partie mise de côté.
 
-**Recommandation inchangée.** `cascade_rejet` pour un tri à relire, où chaque signalement
-coûte du temps d'expert ; `explore_skills` seul pour attraper le plus d'erreurs, au prix
-de 2,6 s de plus par ligne et d'environ 50 % de rejets à tort en plus.
+### Réglage du déclencheur de la cascade (9 décembre)
+
+Avec les verdicts de `json` et d'`explore_skills` sur les 6 732 paires, n'importe quelle
+règle de reprise se rejoue sans appel (sous-commande `cascade-sweep`). Deux familles :
+- `p<s` : `json` rejette, ou accepte avec un `p_match` sous s. `p_match` est quasi
+  binaire (médiane 0,99999 parmi les codes acceptés), d'où des seuils en échelle log ;
+- `ecart<g` : `json` rejette, ou accepte avec un écart de scores (code jugé −
+  alternative) sous g. `ecart<20` est `cascade_serre`.
+
+| Déclencheur | Reprises | Durée | Rappel des erreurs | Rejets à tort | Précision des signalements | Rappel − explore_skills | Rejets à tort − explore_skills |
+|---|---|---|---|---|---|---|---|
+| json seul | 0 % | 3,5 s | 32,7 % | 7,7 % | 56,9 % | −2,4 [−4,3 ; −0,5] | +2,1 [+1,4 ; +2,7] |
+| rejet (`cascade_rejet`) | 13,6 % | 4,6 s | 26,1 % | 3,8 % | 68,2 % | −8,9 [−10,2 ; −7,5] | −1,8 [−2,2 ; −1,5] |
+| p<0,9 | 16,2 % | 4,9 s | 28,1 % | 4,3 % | 67,2 % | −7,0 [−8,2 ; −5,7] | −1,3 [−1,7 ; −1,1] |
+| **p<0,99** | **19,9 %** | **5,3 s** | **30,5 %** | **4,7 %** | **66,7 %** | **−4,5 [−5,4 ; −3,5]** | **−0,9 [−1,1 ; −0,6]** |
+| p<0,999 | 25,0 % | 5,7 s | 31,7 % | 4,9 % | 66,5 % | −3,4 [−4,3 ; −2,5] | −0,7 [−0,9 ; −0,4] |
+| p<0,9999 | 34,3 % | 6,5 s | 32,4 % | 5,2 % | 66,0 % | −2,6 [−3,4 ; −1,9] | −0,4 [−0,6 ; −0,3] |
+| p<0,99999 | 58,1 % | 8,2 s | 34,2 % | 5,5 % | 66,1 % | −0,8 [−1,3 ; −0,4] | −0,2 [−0,3 ; −0,1] |
+| ecart<0 | 26,0 % | 5,8 s | 31,7 % | 5,0 % | 66,4 % | −3,4 [−4,2 ; −2,5] | −0,6 [−0,8 ; −0,4] |
+| ecart<10 | 33,6 % | 6,4 s | 32,5 % | 5,2 % | 66,2 % | −2,5 [−3,3 ; −1,7] | −0,4 [−0,6 ; −0,3] |
+| ecart<20 (`cascade_serre`) | 40,2 % | 7,0 s | 33,1 % | 5,2 % | 66,3 % | −1,9 [−2,6 ; −1,3] | −0,4 [−0,6 ; −0,2] |
+| ecart<40 | 59,6 % | 8,3 s | 33,9 % | 5,5 % | 65,8 % | −1,1 [−1,7 ; −0,6] | −0,1 [−0,3 ; 0,0] |
+| explore_skills seul | 100 % | 7,2 s | 35,0 % | 5,6 % | 66,0 % | — | — |
+
+Écarts en points, intervalle à 95 % (bootstrap apparié, 1 000 tirages). Les autres
+seuils sont dans `cascade_sweep.md`, à côté du run.
+
+- **Un déclencheur un peu plus large récupère la moitié du rappel perdu pour 0,7 s.**
+  Avec `p<0,99`, la cascade reprend 20 % des lignes au lieu de 14 %. Elle ne perd plus
+  que 4,5 points de rappel face à `explore_skills` seul, au lieu de 8,9, pour 5,3 s par
+  ligne au lieu de 4,6 s.
+- **La contrepartie est de 0,9 point de rejets à tort en plus** (4,7 % au lieu de 3,8 %).
+  C'est encore moins qu'`explore_skills` seul (5,6 %) et que `json` seul (7,7 %). La
+  précision des signalements reste à 66-68 % sur toute la plage.
+- **`p_match` et l'écart de scores trient aussi bien l'un que l'autre** : à taux de
+  reprise égal, les résultats sont les mêmes (`p<0,999` et `ecart<0`, `p<0,9999` et
+  `ecart<10`). `p_match` permet seulement des réglages plus fins aux faibles taux.
+- **Au-delà d'environ 35 % de reprises, la cascade ne sert plus à rien** : elle coûte
+  autant ou plus qu'`explore_skills` seul, puisque chaque ligne reprise paie les deux
+  appels, et elle reste en dessous en rappel.
+
+**Recommandation mise à jour.**
+- Pour un tri à relire, où chaque signalement coûte du temps d'expert : `cascade_rejet`,
+  qui a le moins de rejets à tort (3,8 %).
+- **Comme réglage par défaut : la cascade avec `p<0,99`.** Elle tient à moins de 5 points
+  de rappel d'`explore_skills` seul, avec moins de rejets à tort, pour 5,3 s par ligne
+  au lieu de 7,2 s.
+- Pour attraper le plus d'erreurs : `explore_skills` seul.
+- `p<0,99` est choisi sur ces mêmes paires : c'est un réglage, pas une mesure
+  indépendante. La triple annotation sert de contrôle (ci-dessous).
+
+**Contrôle sur la triple annotation (600 tâches).** Le même balayage, rejoué sans appel
+depuis les verdicts `json` et `explore_skills` de la section 000 (reprises non
+pondérées) :
+
+| Déclencheur | Reprises | Durée | Accord majorité | Accord modèle-annotateur | Unanime faux acceptés |
+|---|---|---|---|---|---|
+| json seul | 0 % | 3,7 s | 84,9 % | 81,2 % | 10 / 12 |
+| rejet (`cascade_rejet`) | 11,8 % | 4,7 s | 91,3 % | 86,5 % | 10 / 12 |
+| **p<0,99** | **18,2 %** | **5,2 s** | **90,4 %** | **85,7 %** | **8 / 12** |
+| p<0,999 | 22,2 % | 5,6 s | 90,0 % | 85,4 % | 8 / 12 |
+| ecart<20 (`cascade_serre`) | 32,0 % | 6,4 s | 90,0 % | 85,5 % | 7 / 12 |
+| explore_skills seul | 100 % | 6,8 s | 89,1 % | 84,6 % | 7 / 12 |
+
+- Face à la majorité des annotateurs, `p<0,99` reste au-dessus d'`explore_skills` seul
+  (+1,3 point) et un peu sous `rejet` (−0,9 point). Sur 600 tâches, ces écarts sont de
+  l'ordre du bruit d'un run à l'autre (section 000).
+- Il accepte 2 codes unanimement faux de moins que `rejet`, sur 12 : c'est le rappel
+  regagné, sur un effectif trop petit pour conclure seul.
+- Le seuil tient donc sur la vérité terrain la plus solide : il ne dégrade pas l'accord
+  avec les annotateurs, et il regagne du rappel sur l'étiquette unique.
 
 ## 000. Mode `explore` : navigation dans les notices, consignes et skills (5 décembre)
 
@@ -876,3 +948,10 @@ NOMENCLATURE=naf2008 uv run -m src.evaluation.compare_verifier_variants report \
 
 Environ 2 h 30 pour 13 381 appels à une concurrence de 8, aucun abandon. Le run se
 reprend avec `--resume` s'il est interrompu.
+
+Balayage du déclencheur de la cascade, sans appel (écrit `cascade_sweep.md`) :
+
+```bash
+NOMENCLATURE=naf2008 uv run -m src.evaluation.compare_verifier_variants cascade-sweep \
+  --run-dir $D
+```
