@@ -22,6 +22,9 @@ soumis au secret statistique. Les sorties détaillées restent en local, sous `d
 >   `p_match` sous 0,99 (20 % de reprises au lieu de 14 %) divise par deux la perte de
 >   rappel face à `explore_skills` seul (−4,5 points au lieu de −8,9), pour 0,7 s de plus
 >   par ligne et 0,9 point de rejets à tort en plus.
+> - **Hors échantillon** : sur le reste de la campagne 2024 (4 026 paires jamais vues,
+>   taux d'erreur de 34 %), les mêmes écarts se retrouvent. `p<0,99` ramène la perte de
+>   rappel face à `explore_skills` de 7,6 à 4,8 points.
 
 > **Mise à jour du 5 décembre (section 000) : le mode `explore` avec skills fonctionne.**
 > - Le modèle navigue dans les notices, cherche dans les consignes et charge des skills de
@@ -257,6 +260,66 @@ pondérées) :
   regagné, sur un effectif trop petit pour conclure seul.
 - Le seuil tient donc sur la vérité terrain la plus solide : il ne dégrade pas l'accord
   avec les annotateurs, et il regagne du rappel sur l'étiquette unique.
+
+### Vérification hors échantillon : le reste de la campagne 2024 (9 décembre)
+
+**Pourquoi.** Le seuil `p<0,99` a été choisi sur les 6 732 paires du test. La campagne
+d'annotation 2024 compte d'autres liasses annotées, qui n'ont jamais servi : elles disent
+si les conclusions tiennent ailleurs.
+
+**Le jeu.**
+- Liasses annotées dans Label Studio hors du test (`prepare_naf2008_pairs --rest`), code
+  humain lu dans l'annotation. Une seule annotation par liasse, comme dans le test.
+- Les libellés qui figurent aussi dans le test sont écartés, comme les annotations
+  annulées et les 117 liasses aux codes humains divergents : 4 125 liasses, 4 026 paires
+  dont les codes sont dans le graphe.
+- **Ce n'est pas un tirage au hasard comme le test.** Le taux d'erreur de la production y
+  est de 34 %, contre 20 % dans le test. Les liasses viennent surtout de deux lots presque
+  absents du test, et une partie est restée « en cours » dans Label Studio, donc peut-être
+  pas relue. Les niveaux absolus ne se comparent pas à ceux du test ; les écarts entre
+  variantes, si.
+- Pas de run de référence sur ces paires : strates sur le seul code humain (1 384
+  erreurs, 2 642 codes justes), sans strate `serre`.
+- `qwen4-35b-moe`, commit e67b451 ; 8 030 appels, aucun abandon.
+
+| Variante | Reprises | Durée | Rappel des erreurs | Rejets à tort | Précision des signalements | Verdicts justes |
+|---|---|---|---|---|---|---|
+| json | 0 % | 4,0 s | 26,2 % | 8,3 % | 62,5 % | 69,2 % |
+| explore_skills | 100 % | 8,0 s | 29,2 % | 6,4 % | 70,5 % | 71,5 % |
+| rejet (`cascade_rejet`) | 14,4 % | 5,2 s | 21,6 % | 4,4 % | 72,2 % | 70,2 % |
+| **p<0,99** | **20,3 %** | **5,8 s** | **24,4 %** | **5,1 %** | **71,5 %** | **70,7 %** |
+| p<0,999 | 25,5 % | 6,4 s | 25,7 % | 5,3 % | 71,8 % | 71,0 % |
+| ecart<20 (`cascade_serre`) | 42,1 % | 7,9 s | 27,5 % | 5,7 % | 71,6 % | 71,3 % |
+
+**Les écarts du test se retrouvent** (en points, intervalle à 95 %) :
+
+| Écart | Test (6 732 paires) | Reste de la campagne (4 026 paires) |
+|---|---|---|
+| explore_skills − json, verdicts justes | +2,1 [+1,5 ; +2,8] | +2,2 [+1,4 ; +3,1] |
+| explore_skills − json, précision des signalements | +9,1 [+6,5 ; +11,7] | +8,0 [+5,0 ; +11,3] |
+| rejet − explore_skills, rappel | −8,9 [−10,4 ; −7,5] | −7,6 [−9,0 ; −6,3] |
+| rejet − explore_skills, rejets à tort | −1,8 [−2,2 ; −1,5] | −2,0 [−2,6 ; −1,5] |
+| p<0,99 − explore_skills, rappel | −4,5 [−5,4 ; −3,5] | −4,8 [−5,9 ; −3,7] |
+| p<0,99 − explore_skills, rejets à tort | −0,9 [−1,1 ; −0,6] | −1,3 [−1,7 ; −0,9] |
+
+- **`explore_skills` reste meilleur que `json`** sur tous les critères, avec des écarts du
+  même ordre que sur le test.
+- **Le coût de `cascade_rejet` se confirme** : 7,6 points de rappel en moins face à
+  `explore_skills` seul, soit 105 erreurs laissées passer, pour 54 rejets à tort évités.
+- **`p<0,99` garde son avantage** : la perte de rappel face à `explore_skills` passe de
+  7,6 à 4,8 points, pour 0,6 s de plus par ligne et 0,7 point de rejets à tort en plus.
+  Le gain est un peu plus petit que sur le test (2,8 points regagnés au lieu de 4,4), ce
+  qu'on attend d'un seuil choisi sur le test, mais il reste net.
+- **`p_match` et l'écart de scores trient toujours aussi bien l'un que l'autre**, à taux de
+  reprise égal (`p<0,999` et `ecart<0` : mêmes résultats).
+- Le rappel est plus bas partout que sur le test (26 à 29 % au lieu de 33 à 35 %) : ces
+  lots contiennent plus d'erreurs, et sans doute des cas plus difficiles. Les durées sont
+  aussi un peu plus longues (4,0 s pour `json` au lieu de 3,5 s), sans doute à cause de la
+  charge de l'endpoint.
+
+**Conclusion.** Les recommandations de la section 0000 tiennent hors de l'échantillon où
+elles ont été réglées : la cascade avec `p<0,99` par défaut, `cascade_rejet` pour le moins
+de signalements inutiles, `explore_skills` seul pour le plus de rappel.
 
 ## 000. Mode `explore` : navigation dans les notices, consignes et skills (5 décembre)
 
@@ -955,3 +1018,17 @@ Balayage du déclencheur de la cascade, sans appel (écrit `cascade_sweep.md`) :
 NOMENCLATURE=naf2008 uv run -m src.evaluation.compare_verifier_variants cascade-sweep \
   --run-dir $D
 ```
+
+Reste de la campagne 2024 (vérification hors échantillon), puis `cascade`, `report
+--variants complet` et `cascade-sweep` comme ci-dessus :
+
+```bash
+uv run -m src.evaluation.prepare_naf2008_pairs --rest \
+  --output data/eval/naf2008/pairs_rest_NAF2008.parquet
+NOMENCLATURE=naf2008 uv run -m src.evaluation.compare_verifier_variants run \
+  --pairs data/eval/naf2008/pairs_rest_NAF2008.parquet --reference none \
+  --population all --n-samples 0 --variants json,explore_skills \
+  --output data/eval/verifier_variants_naf2008/reste_campagne --concurrency 8
+```
+
+Environ 1 h 40 pour 8 030 appels à une concurrence de 8, aucun abandon.
