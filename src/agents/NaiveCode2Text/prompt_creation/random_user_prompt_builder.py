@@ -10,11 +10,8 @@ logger = logging.getLogger(__name__)
 
 
 def select_random_items(
-        all_items: list,
-        min_items: int = 1,
-        max_items: int = None,
-        geom_prob: float = 0.7
-        ) -> list:
+    all_items: list, min_items: int = 1, max_items: int = None, geom_prob: float = 0.7
+) -> list:
     """
     Select random items from a list (no replacement).
     The number of elements selected is drawn according to a geometric law.
@@ -32,29 +29,27 @@ def select_random_items(
     """
     # Set max_items to appropriate value
     if max_items is None:
-        max_items = len(all_items)-1
-    max_items = min(max_items, len(all_items)-1)
-    min_items = max(min(min_items, len(all_items)-1), 0)
+        max_items = len(all_items) - 1
+    max_items = min(max_items, len(all_items) - 1)
+    min_items = max(min(min_items, len(all_items) - 1), 0)
 
     # Sample
     random_items = npr.choice(
-            all_items,
-            min(npr.geometric(geom_prob)-1+min_items, max_items),
-            replace=False
-        )
+        all_items, min(npr.geometric(geom_prob) - 1 + min_items, max_items), replace=False
+    )
     return random_items
 
 
 def split_spec_and_select(
-        all_spec: list,
-        examples_divider: str,
-        spec_geom_prob: float = 0.7,
-        spec_min: int = 1,
-        spec_max: int = None,
-        examples_geom_prob: float = 0.5,
-        examples_min: int = 1,
-        examples_max: int = None,
-        ) -> list:
+    all_spec: list,
+    examples_divider: str,
+    spec_geom_prob: float = 0.7,
+    spec_min: int = 1,
+    spec_max: int = None,
+    examples_geom_prob: float = 0.5,
+    examples_min: int = 1,
+    examples_max: int = None,
+) -> list:
     """
     Select random specifications from a list (no replacement).
     Handle the case where specifications contain examples.
@@ -85,10 +80,7 @@ def split_spec_and_select(
     # First, select spec to keep
     if len(all_spec) >= 2:
         random_spec = select_random_items(
-            all_items=all_spec,
-            min_items=spec_min,
-            max_items=spec_max,
-            geom_prob=spec_geom_prob
+            all_items=all_spec, min_items=spec_min, max_items=spec_max, geom_prob=spec_geom_prob
         )
     else:
         random_spec = all_spec
@@ -103,7 +95,7 @@ def split_spec_and_select(
                 all_items=spec[1:],
                 min_items=examples_min,
                 max_items=examples_max,
-                geom_prob=examples_geom_prob
+                geom_prob=examples_geom_prob,
             )
 
             # Add the spec description
@@ -121,19 +113,19 @@ def split_spec_and_select(
 
 
 def build_user_prompt(
-        code_details: dict,
-        language: str = "English",
-        nb_labels: int = 10,
-        includes_divider: str = "\n-",
-        examples_divider: str = "\n",
-        excludes_divider: str = "\n",
-        random_includes_geom_prob: float = 0.7,
-        random_includes_min: int = 1,
-        random_includes_max: int = None,
-        random_examples_geom_prob: float = 0.5,
-        random_examples_min: int = 1,
-        random_examples_max: int = None,
-        ) -> str:
+    code_details: dict,
+    language: str = "English",
+    nb_labels: int = 10,
+    includes_divider: str = "\n-",
+    examples_divider: str = "\n",
+    excludes_divider: str = "\n",
+    random_includes_geom_prob: float = 0.7,
+    random_includes_min: int = 1,
+    random_includes_max: int = None,
+    random_examples_geom_prob: float = 0.5,
+    random_examples_min: int = 1,
+    random_examples_max: int = None,
+) -> str:
     """
     Build user prompt.
 
@@ -169,14 +161,14 @@ def build_user_prompt(
     if code_details["includes"]:
         all_includes = code_details["includes"].split(includes_divider)
 
-        if len(all_includes) >= 2:              # Introduction sentence
+        if len(all_includes) >= 2:  # Introduction sentence
             all_includes = all_includes[1:]
 
         # Case with includes_also: extend the Includes
         if code_details["includes_also"]:
             all_includes_also = code_details["includes_also"].split(includes_divider)
 
-            if len(all_includes_also) >= 2:     # Introduction sentence
+            if len(all_includes_also) >= 2:  # Introduction sentence
                 all_includes_also = all_includes_also[1:]
 
             all_includes += all_includes_also
@@ -191,7 +183,7 @@ def build_user_prompt(
                 spec_max=random_includes_max,
                 examples_geom_prob=random_examples_geom_prob,
                 examples_min=random_examples_min,
-                examples_max=random_examples_max
+                examples_max=random_examples_max,
             )
         else:
             # Select all includes
@@ -211,10 +203,10 @@ def build_user_prompt(
     if language == "English":
         user_prompt = "I would like to generate labels corresponding to the following code:"
 
-        user_prompt += f"\n\nCode : {code_details["code"]}"
+        user_prompt += f"\n\nCode : {code_details['code']}"
 
         if code_details["name"]:
-            user_prompt += f"\n\nTitle : {code_details["name"]}"
+            user_prompt += f"\n\nTitle : {code_details['name']}"
 
         if len(random_includes) >= 1:
             user_prompt += "\n\nIncluded domains:"
@@ -226,18 +218,20 @@ def build_user_prompt(
             for exclude in all_excludes:
                 user_prompt += "\n" + exclude
 
-        user_prompt += f"\n\nInstruction:\nGenerate {nb_labels} different, diverse, and realistic" \
-            + "labels that strictly correspond to this code, fully complying with the official" \
+        user_prompt += (
+            f"\n\nInstruction:\nGenerate {nb_labels} different, diverse, and realistic"
+            + "labels that strictly correspond to this code, fully complying with the official"
             + " description."
+        )
 
     # For French
     elif language == "French":
         user_prompt = "Génère des libellés correspondant au code suivant :"
 
-        user_prompt += f"\n\nCode : {code_details["code"]}"
+        user_prompt += f"\n\nCode : {code_details['code']}"
 
         if code_details["name"]:
-            user_prompt += f"\n\nTitre : {code_details["name"]}"
+            user_prompt += f"\n\nTitre : {code_details['name']}"
 
         if len(random_includes) >= 1:
             user_prompt += "\n\n Domaines inclus :"
@@ -249,7 +243,9 @@ def build_user_prompt(
             for exclude in all_excludes:
                 user_prompt += "\n" + exclude
 
-        user_prompt += f"\n\n Consigne :\nGénère {nb_labels} libellés différents, variés et" \
+        user_prompt += (
+            f"\n\n Consigne :\nGénère {nb_labels} libellés différents, variés et"
             + " réalistes correspondant strictement à ce code, en respectant la notice."
+        )
 
     return user_prompt

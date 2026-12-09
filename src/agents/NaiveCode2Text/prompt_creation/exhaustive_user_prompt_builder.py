@@ -7,11 +7,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-def split_spec_and_group(
-        all_spec: list,
-        examples_divider: str,
-        n_spec: int
-        ) -> list:
+def split_spec_and_group(all_spec: list, examples_divider: str, n_spec: int) -> list:
     """
     Select all specifications from a list and group them by chunks.
     Handle the case where specifications contain examples.
@@ -47,7 +43,6 @@ def split_spec_and_group(
 
         # If the spec contains examples
         if len(spec) >= 2:
-
             # Spec should not be without its examples
             if len(current_spec) == n_spec:
                 final_spec.append(current_spec[-1:])
@@ -73,12 +68,12 @@ def split_spec_and_group(
 
 
 def build_single_user_prompt(
-        includes: list,
-        excludes: list,
-        code_details: dict,
-        language: str = "English",
-        nb_labels: int = 10
-        ) -> str:
+    includes: list,
+    excludes: list,
+    code_details: dict,
+    language: str = "English",
+    nb_labels: int = 10,
+) -> str:
     """
     Build one user prompt from given code details and specifications.
 
@@ -115,9 +110,11 @@ def build_single_user_prompt(
             for exclude in excludes:
                 user_prompt += "\n" + exclude
 
-        user_prompt += f"\n\nInstruction:\nGenerate {nb_labels} different, diverse, and realistic " \
-            + "labels that strictly correspond to this code, fully complying with the official" \
+        user_prompt += (
+            f"\n\nInstruction:\nGenerate {nb_labels} different, diverse, and realistic "
+            + "labels that strictly correspond to this code, fully complying with the official"
             + " description."
+        )
 
     # For French
     elif language == "French":
@@ -138,21 +135,23 @@ def build_single_user_prompt(
             for exclude in excludes:
                 user_prompt += "\n" + exclude
 
-        user_prompt += f"\n\n Consigne :\nGénère {nb_labels} libellés différents, variés et" \
+        user_prompt += (
+            f"\n\n Consigne :\nGénère {nb_labels} libellés différents, variés et"
             + " réalistes correspondant strictement à ce code, en respectant la notice."
+        )
 
     return user_prompt
 
 
 def build_user_prompts(
-        code_details: dict,
-        language: str = "English",
-        nb_labels: int = 10,
-        includes_divider: str = "\n-",
-        examples_divider: str = "\n",
-        excludes_divider: str = "\n",
-        n_spec: int = 5
-        ) -> list:
+    code_details: dict,
+    language: str = "English",
+    nb_labels: int = 10,
+    includes_divider: str = "\n-",
+    examples_divider: str = "\n",
+    excludes_divider: str = "\n",
+    n_spec: int = 5,
+) -> list:
     """
     Build all user prompts for the code, each with mach n_spec specifications.
 
@@ -180,7 +179,7 @@ def build_user_prompts(
     if code_details["includes"]:
         all_includes = code_details["includes"].split(includes_divider)
 
-        if len(all_includes) >= 2:              # Introduction sentence
+        if len(all_includes) >= 2:  # Introduction sentence
             all_includes = all_includes[1:]
 
         includes_list += all_includes
@@ -189,7 +188,7 @@ def build_user_prompts(
     if code_details["includes_also"]:
         all_includes_also = code_details["includes_also"].split(includes_divider)
 
-        if len(all_includes_also) >= 2:     # Introduction sentence
+        if len(all_includes_also) >= 2:  # Introduction sentence
             all_includes_also = all_includes_also[1:]
 
         includes_list += all_includes_also
@@ -197,9 +196,7 @@ def build_user_prompts(
     # Group
     if len(includes_list) >= 1:
         group_includes = split_spec_and_group(
-            all_spec=includes_list,
-            examples_divider=examples_divider,
-            n_spec=n_spec
+            all_spec=includes_list, examples_divider=examples_divider, n_spec=n_spec
         )
     else:
         group_includes = []
@@ -221,7 +218,7 @@ def build_user_prompts(
             excludes=all_excludes,
             code_details=code_details,
             language=language,
-            nb_labels=nb_labels
+            nb_labels=nb_labels,
         )
 
         user_prompts.append(user_prompt)
@@ -233,7 +230,7 @@ def build_user_prompts(
                 excludes=all_excludes,
                 code_details=code_details,
                 language=language,
-                nb_labels=nb_labels
+                nb_labels=nb_labels,
             )
 
             user_prompts.append(user_prompt)

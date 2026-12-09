@@ -4,9 +4,7 @@ of the notice (DD.DDL).
 """
 
 
-def NAF_to_NACE(
-        code: str
-        ) -> str:
+def NAF_to_NACE(code: str) -> str:
     """
     For the case of NAF code format (DDDDL), transform it into NACE (DD.DD).
 
@@ -16,12 +14,10 @@ def NAF_to_NACE(
     Returns:
         str: The code in NACE format.
     """
-    return code[0:2] + '.' + code[2:4]
+    return code[0:2] + "." + code[2:4]
 
 
-def to_proper_NAF(
-        code: str
-        ) -> str:
+def to_proper_NAF(code: str) -> str:
     """
     For the case of bad NAF code format (DDDDL), transform it into proper NAF (DD.DDL).
 
@@ -31,12 +27,10 @@ def to_proper_NAF(
     Returns:
         str: The code in proper NAF format.
     """
-    return code[0:2] + '.' + code[2:]
+    return code[0:2] + "." + code[2:]
 
 
-def to_bad_NAF(
-        code: str
-        ) -> str:
+def to_bad_NAF(code: str) -> str:
     """
     For the case of proper NAF code format (DD.DDL), transform it into bad NAF (DDDDL).
 

@@ -27,20 +27,20 @@ def build_label_generation_model(nb_labels: int) -> Type[BaseModel]:
                 ...,
                 min_items=nb_labels,
                 max_items=nb_labels,
-                description=f"Exactly {nb_labels} generated labels"
-            )
-        )
+                description=f"Exactly {nb_labels} generated labels",
+            ),
+        ),
     )
 
 
 def ask_model(
-        system_prompt: str,
-        user_prompt: str,
-        llm_client: OpenAI,
-        model: str,
-        temperature: float,
-        LabelGeneration: Type[BaseModel]
-        ) -> str:
+    system_prompt: str,
+    user_prompt: str,
+    llm_client: OpenAI,
+    model: str,
+    temperature: float,
+    LabelGeneration: Type[BaseModel],
+) -> str:
     """
     Dialogue with the model.
     The model and the temperature are to be configured in the config.py file.
@@ -60,10 +60,10 @@ def ask_model(
         model=model,
         messages=[
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
+            {"role": "user", "content": user_prompt},
         ],
         temperature=temperature,
-        response_format=LabelGeneration
+        response_format=LabelGeneration,
     )
 
     if response.choices:
@@ -75,13 +75,13 @@ def ask_model(
 
 
 async def ask_model_async(
-        system_prompt: str,
-        user_prompt: str,
-        llm_client: AsyncOpenAI,
-        model: str,
-        temperature: float,
-        LabelGeneration: Type[BaseModel]
-        ) -> str:
+    system_prompt: str,
+    user_prompt: str,
+    llm_client: AsyncOpenAI,
+    model: str,
+    temperature: float,
+    LabelGeneration: Type[BaseModel],
+) -> str:
     """
     Dialogue with the model.
     The model and the temperature are to be configured in the config.py file.
@@ -101,10 +101,10 @@ async def ask_model_async(
         model=model,
         messages=[
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
+            {"role": "user", "content": user_prompt},
         ],
         temperature=temperature,
-        response_format=LabelGeneration
+        response_format=LabelGeneration,
     )
 
     if response.choices:
@@ -116,14 +116,14 @@ async def ask_model_async(
 
 
 async def ask_model_multiple(
-        system_prompt: str,
-        user_prompts: list,
-        llm_client: AsyncOpenAI,
-        model: str,
-        temperature: float,
-        LabelGeneration: Type[BaseModel],
-        max_concurrency: int = 15
-        ) -> list:
+    system_prompt: str,
+    user_prompts: list,
+    llm_client: AsyncOpenAI,
+    model: str,
+    temperature: float,
+    LabelGeneration: Type[BaseModel],
+    max_concurrency: int = 15,
+) -> list:
 
     semaphore = asyncio.Semaphore(max_concurrency)
 
@@ -135,8 +135,8 @@ async def ask_model_multiple(
                 llm_client=llm_client,
                 model=model,
                 temperature=temperature,
-                LabelGeneration=LabelGeneration
-                )
+                LabelGeneration=LabelGeneration,
+            )
 
     tasks = [limited_call(p) for p in user_prompts]
     return await asyncio.gather(*tasks)

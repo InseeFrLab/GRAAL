@@ -4,13 +4,13 @@ import numpy as np
 
 
 def sample_fewshot_lazy(
-        fs: s3fs.S3FileSystem,
-        population_path: str,
-        code_column: str,
-        code: str,
-        label_column: str,
-        n_fewshot: int
-        ) -> np.ndarray:
+    fs: s3fs.S3FileSystem,
+    population_path: str,
+    code_column: str,
+    code: str,
+    label_column: str,
+    n_fewshot: int,
+) -> np.ndarray:
     """
     Sample examples of labels of a certain code using lazyframes from Polars.
 
@@ -53,13 +53,13 @@ def sample_fewshot_lazy(
 
 
 def sample_fewshot_lazy_multi(
-            fs: s3fs.S3FileSystem,
-            population_path: str,
-            code_column: str,
-            codes: list[str],
-            label_column: str,
-            n_fewshot: int,
-        ) -> list[np.ndarray]:
+    fs: s3fs.S3FileSystem,
+    population_path: str,
+    code_column: str,
+    codes: list[str],
+    label_column: str,
+    n_fewshot: int,
+) -> list[np.ndarray]:
     """
     IID sampling per occurrence of codes.
     Same code appearing multiple times will generate independent samples.
@@ -76,16 +76,11 @@ def sample_fewshot_lazy_multi(
             .select([code_column, label_column])
         )
 
-        grouped = (
-            lf.group_by(code_column)
-            .agg(pl.col(label_column).alias("labels"))
-            .collect()
-        )
+        grouped = lf.group_by(code_column).agg(pl.col(label_column).alias("labels")).collect()
 
     # Mapping code -> numpy array of all available labels
     label_pool = {
-        row[code_column]: np.array(row["labels"])
-        for row in grouped.iter_rows(named=True)
+        row[code_column]: np.array(row["labels"]) for row in grouped.iter_rows(named=True)
     }
 
     # iid sampling for each occurrence

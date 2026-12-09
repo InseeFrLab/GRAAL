@@ -15,15 +15,14 @@ from src.agents.NaiveCode2Text.code_retrieval import code_sampler, code_specifie
 from src.agents.NaiveCode2Text.data_preprocessing import NAF_preprocessing
 from src.agents.NaiveCode2Text.fewshot import fewshot_prompt_builder, fewshot_sampler
 from src.agents.NaiveCode2Text.label_generation import label_generator, label_exportation
-from src.agents.NaiveCode2Text.prompt_creation import system_prompt_builder, \
-    exhaustive_user_prompt_builder, random_user_prompt_builder
+from src.agents.NaiveCode2Text.prompt_creation import (
+    system_prompt_builder,
+    exhaustive_user_prompt_builder,
+    random_user_prompt_builder,
+)
 
 
-@hydra.main(
-    version_base=None,
-    config_path="runtime_config",
-    config_name="config"
-    )
+@hydra.main(version_base=None, config_path="runtime_config", config_name="config")
 def main(cfg: DictConfig):
 
     # ======================== INIT ==========================
@@ -34,9 +33,7 @@ def main(cfg: DictConfig):
     root_logger.handlers.clear()
     handler = logging.StreamHandler()
 
-    formatter = logging.Formatter(
-        "%(asctime)s | %(levelname)s | %(message)s"
-    )
+    formatter = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s")
 
     handler.setFormatter(formatter)
     root_logger.addHandler(handler)
@@ -52,17 +49,17 @@ def main(cfg: DictConfig):
 
     # Access configurations
     FS = s3fs.S3FileSystem(
-        client_kwargs={'endpoint_url': "https://" + os.environ["AWS_S3_ENDPOINT"]},
+        client_kwargs={"endpoint_url": "https://" + os.environ["AWS_S3_ENDPOINT"]},
         key=os.environ["AWS_ACCESS_KEY_ID"],
         secret=os.environ["AWS_SECRET_ACCESS_KEY"],
-        token=os.environ["AWS_SESSION_TOKEN"]
+        token=os.environ["AWS_SESSION_TOKEN"],
     )
 
     # Neo4j connection
     NOTICE_GRAPH = Neo4jGraph(
         url=os.environ["NEO4J_URL"],
         username=os.environ["NEO4J_USERNAME"],
-        password=os.environ["NEO4J_PWD"]
+        password=os.environ["NEO4J_PWD"],
     )
 
     # Connecting to Generation Client
@@ -85,7 +82,7 @@ def main(cfg: DictConfig):
         n_fewshot=cfg["fewshot"]["n_fewshot"],
         model_name=cfg["export"]["model_name"],
         model=cfg["llm"]["model"],
-        )
+    )
 
     # ======================== SAMPLING CODES ==========================
     root_logger.info("Sampling from data...")
@@ -94,9 +91,8 @@ def main(cfg: DictConfig):
 
     if cfg["main"]["exhaustive_sampling"]:
         code_list += code_specifier.get_all_codes(
-                        graph=NOTICE_GRAPH,
-                        n_samples_per_code=cfg["exhaustivity"]["min_prompts_per_code"]
-                    )
+            graph=NOTICE_GRAPH, n_samples_per_code=cfg["exhaustivity"]["min_prompts_per_code"]
+        )
 
         code_list = [NAF_preprocessing.to_bad_NAF(code) for code in code_list]
 
@@ -104,11 +100,11 @@ def main(cfg: DictConfig):
 
     if cfg["main"]["n_random_codes"] > 0:
         code_list += code_sampler.sample_codes_lazy(
-                        fs=FS,
-                        population_path=cfg["sampling"]["population_path"],
-                        code_column=cfg["sampling"]["code_column"],
-                        n_codes=cfg["main"]["n_random_codes"]
-                    )
+            fs=FS,
+            population_path=cfg["sampling"]["population_path"],
+            code_column=cfg["sampling"]["code_column"],
+            n_codes=cfg["main"]["n_random_codes"],
+        )
 
     # NAF to NACE
     if cfg["naf"]["convert_naf_to_nace"]:
@@ -131,7 +127,7 @@ def main(cfg: DictConfig):
             code_column=cfg["sampling"]["code_column"],
             codes=code_list,
             label_column=cfg["fewshot"]["label_column"],
-            n_fewshot=cfg["fewshot"]["n_fewshot"]
+            n_fewshot=cfg["fewshot"]["n_fewshot"],
         )
 
     # ======================== CODE DETAILS ==========================
@@ -139,9 +135,8 @@ def main(cfg: DictConfig):
     unique_codes = list(set(new_code_list))
 
     code_details = code_specifier.get_code_list_information(
-                graph=NOTICE_GRAPH,
-                code_list=unique_codes
-                )
+        graph=NOTICE_GRAPH, code_list=unique_codes
+    )
 
     # ======================== PROMPT CREATION ==========================
     root_logger.info("Creating prompts...")
@@ -149,16 +144,16 @@ def main(cfg: DictConfig):
     # System prompt
     if cfg["main"]["use_fewshot"]:
         system_prompt = fewshot_prompt_builder.build_fewshot_system_prompt(
-                prompt_path=cfg["prompt"]["prompt_path"],
-                language=cfg["main"]["language"],
-                nb_labels=cfg["main"]["n_labels_per_gen"]
-            )
+            prompt_path=cfg["prompt"]["prompt_path"],
+            language=cfg["main"]["language"],
+            nb_labels=cfg["main"]["n_labels_per_gen"],
+        )
     else:
         system_prompt = system_prompt_builder.build_system_prompt(
-                prompt_path=cfg["prompt"]["prompt_path"],
-                language=cfg["main"]["language"],
-                nb_labels=cfg["main"]["n_labels_per_gen"]
-            )
+            prompt_path=cfg["prompt"]["prompt_path"],
+            language=cfg["main"]["language"],
+            nb_labels=cfg["main"]["n_labels_per_gen"],
+        )
 
     valid_items = []
 
@@ -168,7 +163,6 @@ def main(cfg: DictConfig):
         code_spec = code_details[new_code]
 
         try:
-
             # First for the exhaustivity part
             if cfg["main"]["exhaustive_sampling"] and i < N_EXHAUSTIVE:
                 user_prompts = exhaustive_user_prompt_builder.build_user_prompts(
@@ -178,21 +172,18 @@ def main(cfg: DictConfig):
                     includes_divider=cfg["spec"]["includes_divider"],
                     examples_divider=cfg["spec"]["examples_divider"],
                     excludes_divider=cfg["spec"]["excludes_divider"],
-                    n_spec=cfg["exhaustivity"]["n_spec_per_prompt"]
+                    n_spec=cfg["exhaustivity"]["n_spec_per_prompt"],
                 )
 
                 for user_prompt in user_prompts:
                     if cfg["main"]["use_fewshot"]:
                         user_prompt += fewshot_prompt_builder.add_fewshot_user_prompt(
-                            fewshot=fewshot,
-                            language=cfg["main"]["language"]
+                            fewshot=fewshot, language=cfg["main"]["language"]
                         )
 
-                    valid_items.append({
-                        "code": new_code,
-                        "name": code_spec["name"],
-                        "prompt": user_prompt
-                    })
+                    valid_items.append(
+                        {"code": new_code, "name": code_spec["name"], "prompt": user_prompt}
+                    )
 
             # For the random part
             elif cfg["main"]["n_random_codes"] > 0:
@@ -208,20 +199,17 @@ def main(cfg: DictConfig):
                     random_includes_max=cfg["random"]["includes"]["max"],
                     random_examples_geom_prob=cfg["random"]["examples"]["geom_prob"],
                     random_examples_min=cfg["random"]["examples"]["min"],
-                    random_examples_max=cfg["random"]["examples"]["max"]
-                    )
+                    random_examples_max=cfg["random"]["examples"]["max"],
+                )
 
                 if cfg["main"]["use_fewshot"]:
                     user_prompt += fewshot_prompt_builder.add_fewshot_user_prompt(
-                        fewshot=fewshot,
-                        language=cfg["main"]["language"]
+                        fewshot=fewshot, language=cfg["main"]["language"]
                     )
 
-                valid_items.append({
-                    "code": new_code,
-                    "name": code_spec["name"],
-                    "prompt": user_prompt
-                })
+                valid_items.append(
+                    {"code": new_code, "name": code_spec["name"], "prompt": user_prompt}
+                )
 
         except Exception as e:
             root_logger.warning(f"Error preparing code {new_code}, skipping...\nDetails: {e}")
@@ -229,7 +217,9 @@ def main(cfg: DictConfig):
             continue
 
     # ======================== LABEL GENERATION ==========================
-    root_logger.info(f"""Generating {len(valid_items)*cfg["main"]["n_labels_per_gen"]} labels...""")
+    root_logger.info(
+        f"""Generating {len(valid_items) * cfg["main"]["n_labels_per_gen"]} labels..."""
+    )
 
     results_buffer = []
     n_batches = len(valid_items) // cfg["llm"]["generation_batch_size"]
@@ -241,7 +231,7 @@ def main(cfg: DictConfig):
             f"""Processing batch {(i // cfg["llm"]["generation_batch_size"]) + 1}/{n_batches}..."""
         )
 
-        batch = valid_items[i:i + cfg["llm"]["generation_batch_size"]]
+        batch = valid_items[i : i + cfg["llm"]["generation_batch_size"]]
         prompts = [item["prompt"] for item in batch]
 
         try:
@@ -253,16 +243,14 @@ def main(cfg: DictConfig):
                     model=cfg["llm"]["model"],
                     temperature=cfg["llm"]["temperature"],
                     LabelGeneration=LabelGenerationModel,
-                    max_concurrency=len(prompts)
+                    max_concurrency=len(prompts),
                 )
             )
 
             for item, generation in zip(batch, generations):
-                results_buffer.append({
-                    "code": item["code"],
-                    "name": item["name"],
-                    "labels": generation.labels
-                })
+                results_buffer.append(
+                    {"code": item["code"], "name": item["name"], "labels": generation.labels}
+                )
 
         except Exception as e:
             root_logger.warning(f"Batch generation failed, retrying... Details: {e}")
@@ -276,16 +264,14 @@ def main(cfg: DictConfig):
                         model=cfg["llm"]["model"],
                         temperature=cfg["llm"]["temperature"],
                         LabelGeneration=LabelGenerationModel,
-                        max_concurrency=len(prompts)
+                        max_concurrency=len(prompts),
                     )
                 )
 
                 for item, generation in zip(batch, generations):
-                    results_buffer.append({
-                        "code": item["code"],
-                        "name": item["name"],
-                        "labels": generation.labels
-                    })
+                    results_buffer.append(
+                        {"code": item["code"], "name": item["name"], "labels": generation.labels}
+                    )
 
                 root_logger.info("The new trial was succesful.")
 
@@ -294,8 +280,9 @@ def main(cfg: DictConfig):
                 root_logger.info(traceback.format_exc())
 
         # ======================== INTERMEDIATE SAVE ==========================
-        if (cfg["export"]["output_format"] == ".parquet") and \
-                (len(results_buffer) >= cfg["export"]["save_batch_size"]):
+        if (cfg["export"]["output_format"] == ".parquet") and (
+            len(results_buffer) >= cfg["export"]["save_batch_size"]
+        ):
             root_logger.info("Saving intermediate results...")
 
             try:
@@ -304,11 +291,7 @@ def main(cfg: DictConfig):
                 labels = [r["labels"] for r in results_buffer]
 
                 label_exportation.export_to_parquet(
-                    codes=codes,
-                    names=names,
-                    labels=labels,
-                    file_path=FINAL_PATH,
-                    fs=FS
+                    codes=codes, names=names, labels=labels, file_path=FINAL_PATH, fs=FS
                 )
 
             except Exception as e:
@@ -333,8 +316,8 @@ def main(cfg: DictConfig):
             names=names,
             labels=labels,
             file_path=FINAL_PATH,
-            generation_time=end-start
-            )
+            generation_time=end - start,
+        )
 
     elif cfg["export"]["output_format"] == "terminal":
         root_logger.info("Printing the results...")
@@ -344,11 +327,8 @@ def main(cfg: DictConfig):
         labels = [r["labels"] for r in results_buffer]
 
         label_exportation.print_in_terminal(
-            codes=codes,
-            names=names,
-            labels=labels,
-            generation_time=end-start
-            )
+            codes=codes, names=names, labels=labels, generation_time=end - start
+        )
 
     elif cfg["export"]["output_format"] == ".parquet" and results_buffer:
         root_logger.info("Saving final remaining results...")
@@ -359,11 +339,7 @@ def main(cfg: DictConfig):
             labels = [r["labels"] for r in results_buffer]
 
             label_exportation.export_to_parquet(
-                codes=codes,
-                names=names,
-                labels=labels,
-                file_path=FINAL_PATH,
-                fs=FS
+                codes=codes, names=names, labels=labels, file_path=FINAL_PATH, fs=FS
             )
 
         except Exception as e:

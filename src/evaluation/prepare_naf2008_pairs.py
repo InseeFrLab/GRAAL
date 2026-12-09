@@ -85,9 +85,11 @@ def main() -> int:
         f"{len(pairs)} lignes ; accord production / humain : "
         f"{(pairs['apet_finale'] == pairs['apet_manual']).mean():.1%}"
     )
-    with get_file_system().open(args.output, "wb") if args.output.startswith(
-        "projet-"
-    ) else open(args.output, "wb") as f:
+    with (
+        get_file_system().open(args.output, "wb")
+        if args.output.startswith("projet-")
+        else open(args.output, "wb") as f
+    ):
         pairs.write_parquet(f)
     logger.info(f"Écrit : {args.output}")
     return 0

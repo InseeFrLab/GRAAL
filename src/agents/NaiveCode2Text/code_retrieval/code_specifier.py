@@ -5,10 +5,7 @@ from langchain_neo4j import Neo4jGraph
 logger = logging.getLogger(__name__)
 
 
-def get_all_codes(
-        graph: Neo4jGraph,
-        n_samples_per_code: int
-        ) -> list:
+def get_all_codes(graph: Neo4jGraph, n_samples_per_code: int) -> list:
     """
     Sample codes with replacement using lazyframes from Polars.
 
@@ -42,10 +39,7 @@ def get_all_codes(
     return result
 
 
-def get_code_information(
-        graph: Neo4jGraph,
-        code: str
-        ) -> dict:
+def get_code_information(graph: Neo4jGraph, code: str) -> dict:
     """
     Retrieve code specifications from a Neo4j graph
 
@@ -83,10 +77,7 @@ def get_code_information(
     return result[0]
 
 
-def get_code_list_information(
-        graph: Neo4jGraph,
-        code_list: list[str]
-        ) -> dict:
+def get_code_list_information(graph: Neo4jGraph, code_list: list[str]) -> dict:
     """
     Retrieve code specifications from a Neo4j graph for multiple codes.
 
@@ -137,7 +128,7 @@ def get_code_list_information(
             "includes": record["includes"],
             "includes_also": record["includes_also"],
             "excludes": record["excludes"],
-            "implementation_rule": record["implementation_rule"]
+            "implementation_rule": record["implementation_rule"],
         }
 
     return code_dict

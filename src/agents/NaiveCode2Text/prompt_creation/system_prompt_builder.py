@@ -4,10 +4,10 @@ logger = logging.getLogger(__name__)
 
 
 def build_system_prompt(
-        prompt_path: str,
-        language: str = "English",
-        nb_labels: int = 10,
-        ) -> str:
+    prompt_path: str,
+    language: str = "English",
+    nb_labels: int = 10,
+) -> str:
     """
     Import system prompt with the correct language and specify the number of labels.
 
@@ -31,7 +31,7 @@ def build_system_prompt(
 
     # Importing prompt
     file_path = prompt_path + "system_prompt" + suffix + ".txt"
-    with open(file=file_path, mode='r') as f:
+    with open(file=file_path, mode="r") as f:
         system_prompt = f.read()
 
     # Indicating the correct number of labels

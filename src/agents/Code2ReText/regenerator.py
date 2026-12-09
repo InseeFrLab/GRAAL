@@ -17,6 +17,7 @@ from langfuse.langchain import CallbackHandler
 # ÉTAT PARTAGÉ ENTRE LES DEUX AGENTS
 # ==============================================================================
 
+
 class AgentState(TypedDict):
     # Contexte de la tâche (immuable)
     code: str
@@ -28,11 +29,11 @@ class AgentState(TypedDict):
     generator_messages: list
 
     # Résultats intermédiaires
-    current_labels: List[str]           # dernière génération brute
-    discrimination_results: List[str]   # résultats bruts de discriminate_labels
-    invalid_indices: List[int]          # indices des libellés invalides
-    exact_match_indices: List[int]      # indices des libellés qui sont des copies exactes
-    human_examples: List[str]           # exemples humains récupérés depuis Qdrant
+    current_labels: List[str]  # dernière génération brute
+    discrimination_results: List[str]  # résultats bruts de discriminate_labels
+    invalid_indices: List[int]  # indices des libellés invalides
+    exact_match_indices: List[int]  # indices des libellés qui sont des copies exactes
+    human_examples: List[str]  # exemples humains récupérés depuis Qdrant
 
     # Consignes dynamiques produites par le superviseur
     supervisor_instructions: Optional[str]
@@ -46,6 +47,7 @@ class AgentState(TypedDict):
 # MODÈLES PYDANTIC
 # ==============================================================================
 
+
 class LabelList(BaseModel):
     labels: List[str]
 
@@ -53,6 +55,7 @@ class LabelList(BaseModel):
 # ==============================================================================
 # REGENERATOR
 # ==============================================================================
+
 
 class ReGenerator:
     """
@@ -91,7 +94,7 @@ class ReGenerator:
 
         self.LabelGeneration = create_model(
             "LabelGeneration",
-            labels=(List[str], Field(..., min_items=nb_labels, max_items=nb_labels))
+            labels=(List[str], Field(..., min_items=nb_labels, max_items=nb_labels)),
         )
 
         self.graph = self._compile_graph()
@@ -109,23 +112,18 @@ class ReGenerator:
         messages = list(state["generator_messages"])
 
         if state["supervisor_instructions"]:
-            messages.append({
-                "role": "user",
-                "content": state["supervisor_instructions"]
-            })
+            messages.append({"role": "user", "content": state["supervisor_instructions"]})
 
         llm_structured = self.gen_client.with_structured_output(self.LabelGeneration)
         result = await llm_structured.ainvoke(messages)
 
         # On mémorise les messages enrichis pour les tours suivants
-        updated_messages = messages + [
-            {"role": "assistant", "content": str(result.labels)}
-        ]
+        updated_messages = messages + [{"role": "assistant", "content": str(result.labels)}]
 
         return {
             "generator_messages": updated_messages,
             "current_labels": result.labels,
-            "supervisor_instructions": None,   # reset pour le prochain tour
+            "supervisor_instructions": None,  # reset pour le prochain tour
         }
 
     # ==========================================================================
@@ -138,11 +136,7 @@ class ReGenerator:
         iteration = state["iteration"]
 
         async with httpx.AsyncClient() as client:
-            response = await client.post(
-                self.discrim_url,
-                json={"texts": labels},
-                timeout=60.0
-            )
+            response = await client.post(self.discrim_url, json={"texts": labels}, timeout=60.0)
 
         if response.status_code != 200:
             # En cas d'erreur API, on considère tout comme valide pour ne pas bloquer
@@ -166,15 +160,13 @@ class ReGenerator:
             if trace_id:
                 # 1. Enregistrement du score spécifique au tour
                 client.score_current_trace(
-                    name=f"erreurs_tour_{iteration}",
-                    value=nb_invalides,
-                    data_type="NUMERIC"
+                    name=f"erreurs_tour_{iteration}", value=nb_invalides, data_type="NUMERIC"
                 )
 
                 client.score_current_trace(
                     name=f"error_rate_lap_{iteration}",
-                    value=nb_invalides/len(labels),
-                    data_type="NUMERIC"
+                    value=nb_invalides / len(labels),
+                    data_type="NUMERIC",
                 )
 
         discrimination_results = [
@@ -184,7 +176,7 @@ class ReGenerator:
         return {
             "discrimination_results": discrimination_results,
             "invalid_indices": invalid_indices,
-            "exact_match_indices": [],          # sera rempli par _find_exact_matches
+            "exact_match_indices": [],  # sera rempli par _find_exact_matches
             "all_valid": len(invalid_indices) == 0,
         }
 
@@ -207,15 +199,17 @@ class ReGenerator:
         exact_match_indices = []
 
         for idx, label in zip(invalid_indices, invalid_labels):
-            query_vector = self.embed_client.embeddings.create(
-                model=self.embed_model, input=label
-            ).data[0].embedding
+            query_vector = (
+                self.embed_client.embeddings.create(model=self.embed_model, input=label)
+                .data[0]
+                .embedding
+            )
 
             points = self.qdrant_client.query_points(
                 collection_name=self.qdrant_collection,
                 query=query_vector,
                 with_payload=True,
-                limit=5
+                limit=5,
             ).points
 
             retrieved = [p.payload["label"] for p in points]
@@ -254,12 +248,16 @@ class ReGenerator:
         # Préparation du rapport d'anomalies textuel pour le LLM Superviseur
         evaluation_report = []
         evaluation_report.append(f"--- RAPPORTS DES ANOMALIES (Tour {iteration + 1}) ---")
-        
+
         for i, label in enumerate(labels):
             if i in exact_match_indices:
-                evaluation_report.append(f"Libellé : '{label}' -> ERREUR : Copie exacte d'un vrai libellé de la base de données. REJETÉ.")
+                evaluation_report.append(
+                    f"Libellé : '{label}' -> ERREUR : Copie exacte d'un vrai libellé de la base de données. REJETÉ."
+                )
             elif i in invalid_indices:
-                evaluation_report.append(f"Libellé : '{label}' -> ERREUR : Détecté comme 'Style IA' par le discriminateur. REJETÉ.")
+                evaluation_report.append(
+                    f"Libellé : '{label}' -> ERREUR : Détecté comme 'Style IA' par le discriminateur. REJETÉ."
+                )
             else:
                 evaluation_report.append(f"Libellé : '{label}' -> VALIDE (À conserver tel quel).")
 
@@ -276,10 +274,12 @@ class ReGenerator:
         )
 
         # Appel au LLM (On utilise le même client, mais sans structured output pour avoir une critique textuelle riche)
-        supervisor_response = await self.gen_client.ainvoke([
-            {"role": "system", "content": self.sup_prompt},
-            {"role": "user", "content": supervisor_user_content}
-        ])
+        supervisor_response = await self.gen_client.ainvoke(
+            [
+                {"role": "system", "content": self.sup_prompt},
+                {"role": "user", "content": supervisor_user_content},
+            ]
+        )
 
         # Extraction des consignes rédigées par le LLM
         instructions = supervisor_response.content
@@ -329,7 +329,7 @@ class ReGenerator:
             {
                 "supervisor_discriminate": "supervisor_discriminate",
                 "end": END,
-            }
+            },
         )
 
         workflow.add_conditional_edges(
@@ -338,7 +338,7 @@ class ReGenerator:
             {
                 "end": END,
                 "supervisor_find_matches": "supervisor_find_matches",
-            }
+            },
         )
 
         workflow.add_edge("supervisor_find_matches", "supervisor_build_instructions")
@@ -351,11 +351,7 @@ class ReGenerator:
     # ==========================================================================
 
     async def run_single_agent(
-        self,
-        user_prompt: str,
-        code: str = "",
-        code_name: str = "",
-        session_id: str = None
+        self, user_prompt: str, code: str = "", code_name: str = "", session_id: str = None
     ) -> LabelList:
 
         initial_state: AgentState = {
@@ -386,10 +382,7 @@ class ReGenerator:
         if session_id:
             run_config["metadata"] = {"langfuse_session_id": session_id}
 
-        final_state = await self.graph.ainvoke(
-            initial_state,
-            config=run_config
-        )
+        final_state = await self.graph.ainvoke(initial_state, config=run_config)
 
         return self.LabelGeneration(labels=final_state["current_labels"])
 
@@ -399,7 +392,7 @@ class ReGenerator:
         codes: Optional[List[str]] = None,
         code_names: Optional[List[str]] = None,
         max_concurrency: int = 15,
-        session_id: str = None
+        session_id: str = None,
     ) -> List[LabelList]:
 
         if codes is None:
@@ -413,8 +406,5 @@ class ReGenerator:
             async with semaphore:
                 return await self.run_single_agent(prompt, code, code_name, session_id)
 
-        tasks = [
-            safe_run(p, c, cn)
-            for p, c, cn in zip(user_prompts, codes, code_names)
-        ]
+        tasks = [safe_run(p, c, cn) for p, c, cn in zip(user_prompts, codes, code_names)]
         return await asyncio.gather(*tasks)

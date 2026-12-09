@@ -124,6 +124,7 @@ def attach_bodies(posts: list[Post], lines: list[str]) -> list[str]:
     start = next(
         i for i, line in enumerate(lines) if line.startswith(f"Section A : {posts[0].name[:10]}")
     )
+
     def is_heading(line: str, post: Post) -> bool:
         # Le code seul ne suffit pas : une phrase de notice peut commencer par le code
         # attendu (« 50.1 et 50.2, tandis que… »). Le début de l'intitulé doit suivre.

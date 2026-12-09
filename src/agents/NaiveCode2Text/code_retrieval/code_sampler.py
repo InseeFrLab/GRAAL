@@ -3,11 +3,8 @@ import s3fs
 
 
 def sample_codes_lazy(
-        fs: s3fs.S3FileSystem,
-        population_path: str,
-        code_column: str,
-        n_codes: int
-        ) -> list:
+    fs: s3fs.S3FileSystem, population_path: str, code_column: str, n_codes: int
+) -> list:
     """
     Sample codes with replacement using lazyframes from Polars.
 
@@ -21,11 +18,8 @@ def sample_codes_lazy(
         list: A list of n_codes codes sampled with replacement.
     """
 
-    with fs.open(population_path, 'rb') as f:
-        lf = (
-            pl.scan_parquet(f)
-            .with_row_index("row_id")
-        )
+    with fs.open(population_path, "rb") as f:
+        lf = pl.scan_parquet(f).with_row_index("row_id")
 
         total_rows = lf.select(pl.len()).collect().item()
 

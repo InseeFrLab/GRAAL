@@ -9,16 +9,16 @@ logger = logging.getLogger(__name__)
 
 
 def create_file_name(
-        output_path: str,
-        output_format: str,
-        temperature: float,
-        language: str,
-        exhaustive_sampling: bool = False,
-        use_fewshot: bool = False,
-        n_fewshot: int = 0,
-        model_name: str = None,
-        model: str = None,
-        ) -> str:
+    output_path: str,
+    output_format: str,
+    temperature: float,
+    language: str,
+    exhaustive_sampling: bool = False,
+    use_fewshot: bool = False,
+    n_fewshot: int = 0,
+    model_name: str = None,
+    model: str = None,
+) -> str:
     """
     Create the full output_path with an automatic name representing the config inputs.
 
@@ -40,7 +40,7 @@ def create_file_name(
     if output_format == "terminal":
         return ""
 
-    date = datetime.today().strftime('%Y-%m-%d')
+    date = datetime.today().strftime("%Y-%m-%d")
 
     temp_string = f"_temp{temperature}".replace(".", "")
 
@@ -75,12 +75,8 @@ def create_file_name(
 
 
 def export_to_txt(
-        codes: list,
-        names: list,
-        labels: list,
-        file_path: str,
-        generation_time: float
-        ) -> bool:
+    codes: list, names: list, labels: list, file_path: str, generation_time: float
+) -> bool:
     """
     Save results to file .txt
     The number of codes used for generation should not exceed 100.
@@ -119,12 +115,8 @@ def export_to_txt(
 
 
 def export_to_parquet(
-        codes: list,
-        names: list,
-        labels: list,
-        file_path: str,
-        fs: s3fs.S3FileSystem
-        ) -> bool:
+    codes: list, names: list, labels: list, file_path: str, fs: s3fs.S3FileSystem
+) -> bool:
     """
     Save results to file .txt
     The number of codes used for generation should not exceed 100.
@@ -142,8 +134,9 @@ def export_to_parquet(
     """
 
     # Basic validation
-    assert (len(codes) == len(names) == len(labels)), \
+    assert len(codes) == len(names) == len(labels), (
         "Codes, names, and labels must have the same length."
+    )
 
     assert len(codes) != 0, "Empty input: nothing to export."
 
@@ -151,15 +144,10 @@ def export_to_parquet(
     rows = []
 
     for code, name, generated_labels in zip(codes, names, labels):
-
         assert isinstance(generated_labels, list), "Labels must be stored in a list."
 
         for label in generated_labels:
-            rows.append({
-                "code": code,
-                "name": name,
-                "label": label
-            })
+            rows.append({"code": code, "name": name, "label": label})
 
     # Save to parquet
     df = pd.DataFrame(rows)
@@ -172,29 +160,20 @@ def export_to_parquet(
             logger.info(f"No file found at location {file_path}, creating...")
     else:
         try:
-            with fs.open(file_path, 'rb') as f:
+            with fs.open(file_path, "rb") as f:
                 existing_df = pd.read_parquet(f)
             df = pd.concat([existing_df, df], ignore_index=True)
         except FileNotFoundError:
             logger.info(f"No file found at location {file_path}, creating...")
 
-    df.to_parquet(
-        file_path,
-        engine="pyarrow",
-        index=False,
-        filesystem=fs
-    )
+    df.to_parquet(file_path, engine="pyarrow", index=False, filesystem=fs)
 
     return True
 
 
 def print_in_terminal(
-        codes: list,
-        names: list,
-        labels: list,
-        generation_time: float,
-        ai_confidence: list = None
-        ) -> bool:
+    codes: list, names: list, labels: list, generation_time: float, ai_confidence: list = None
+) -> bool:
     """
     Save results to file .txt
     The number of codes used for generation should not exceed 100.
