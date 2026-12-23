@@ -1,6 +1,7 @@
 import logging
 import math
 import os
+import unicodedata
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -150,6 +151,44 @@ def make_notice_tools(graph):
     return [function_tool(get_notices)]
 
 
+def make_search_tool(graph, limit: int = 12, context: int = 90):
+    """Recherche plein texte dans les notices des codes terminaux.
+
+    Les outils de `make_tools` partent d'un code : l'agent ne lit que les notices des
+    branches où le résumé (qui ne donne que les intitulés) l'a déjà orienté. Quand le
+    mot du libellé n'est cité que dans la notice d'un code dont l'intitulé ne l'évoque
+    pas — « réflexologie » et « hypnothérapie » dans 86.96Y « médecine traditionnelle,
+    complémentaire et alternative » —, l'agent ne l'ouvre jamais et conclut ailleurs
+    (96.22Y, soins de beauté). Cet outil part du mot, pas du code. Batch, comme
+    `get_notices` : plusieurs termes en un seul tour.
+
+    `limit` (codes renvoyés) et `context` (caractères d'extrait de part et d'autre du
+    mot) règlent la taille de la sortie.
+    """
+
+    def search_notices(terms: List[str]) -> Dict[str, Any]:
+        return graph.search_notices(terms, limit=limit, context=context)
+
+    search_notices.__doc__ = f"""
+        Cherche des mots dans les notices de tous les codes terminaux {NOMENCLATURE.summary_name}
+        (intitulé, règle d'affectation, « comprend », « comprend également », « ne comprend pas »).
+        Sans accents ni majuscules à respecter. Donnez des racines courtes pour couvrir les
+        variantes (ex: "réflexolog", "maréch", "conciergerie"), plusieurs termes en un seul appel.
+
+        Args:
+            terms: Mots ou racines à chercher (3 caractères au moins chacun).
+
+        Returns:
+            Les codes terminaux qui citent ces termes (au plus {limit}), classés par pertinence :
+            d'abord ceux qui citent plusieurs termes, et les termes rares plutôt que les
+            mots courants. Pour chacun : code, nom, score, et ses citations (terme, section
+            "intitulé", "comprend" ou "ne comprend pas", extrait de notice autour du mot).
+            Une citation en « ne comprend pas » renvoie vers un autre code, indiqué dans
+            l'extrait. Un code trouvé est un candidat à comparer, pas une réponse.
+        """
+    return [function_tool(search_notices)]
+
+
 class Neo4JConfig(BaseModel):
     url: str
     username: str
@@ -196,6 +235,10 @@ class Graph:
         """
         return make_tools(self)
 
+    def get_search_tools(self, limit: int = 12, context: int = 90):
+        """La recherche plein texte dans les notices (cf. `make_search_tool`)."""
+        return make_search_tool(self, limit=limit, context=context)
+
     def get_notice_tools(self):
         """Le seul outil des agents qui connaissent déjà la nomenclature (cf.
         `make_notice_tools`) : la lecture batch de notices."""
@@ -210,11 +253,34 @@ class Graph:
         avec un point inséré après les 2 premiers caractères. Partagé par tous les
         lookups par code (get_code_information, get_children, get_descendants,
         get_siblings, get_parent) plutôt que dupliqué dans chacun.
+
+        En dernier recours, un code de classe qui n'existe pas comme noeud est résolu
+        vers son unique sous-classe (cf. `resolve_code`).
         """
         data = fetch(code)
         if not data and "." not in code and len(code) > 2:
-            data = fetch(f"{code[:2]}.{code[2:]}")
+            code = f"{code[:2]}.{code[2:]}"
+            data = fetch(code)
+        if not data:
+            resolved = self.resolve_code(code)
+            if resolved != code:
+                data = fetch(resolved)
         return data
+
+    def resolve_code(self, code: str) -> str:
+        """Le code tel qu'il existe dans le graphe : `code` s'il y est, sinon son unique
+        variante à un caractère de plus, sinon `code` inchangé.
+
+        En NAF 2025, une classe qui n'a qu'une seule sous-classe n'existe que sous la
+        forme de cette sous-classe (« 70.20Y », pas de noeud « 70.20 ») — mais c'est le
+        code NACE européen « 70.20 » que les modèles écrivent spontanément. Sans cette
+        résolution, l'outil répondait « not found » et un code final « 70.20 » était
+        compté faux alors que la réponse était juste.
+        """
+        if not code or self._cached_get_code_information(code):
+            return code
+        candidates = self._cached_single_char_extensions(code)
+        return candidates[0] if len(candidates) == 1 else code
 
     def get_code_information(self, code: str) -> Dict[str, Any]:
         """Retourne les informations d'un code (nom, notice complète, parent, enfants).
@@ -249,6 +315,111 @@ class Graph:
                 sections.append(section)
         return "\n\n".join(sections)
 
+    # Sections cherchées par `search_notices`, dans l'ordre de priorité des résultats.
+    _SEARCH_SECTIONS = (
+        ("NAME", "intitulé"),
+        ("Implementation_rule", "comprend"),
+        ("Includes", "comprend"),
+        ("IncludesAlso", "comprend"),
+        ("Excludes", "ne comprend pas"),
+    )
+
+    @lru_cache(maxsize=1)
+    def _final_notices(self) -> Tuple[Tuple[Tuple[str, Any], ...], ...]:
+        query = """
+        MATCH (n) WHERE n.FINAL = 1
+        RETURN n.CODE AS CODE, n.NAME AS NAME, n.Implementation_rule AS Implementation_rule,
+               n.Includes AS Includes, n.IncludesAlso AS IncludesAlso, n.Excludes AS Excludes
+        ORDER BY n.CODE
+        """
+        return _freeze_list_of_dicts(self.graph.query(query))
+
+    @staticmethod
+    def _fold(text: str) -> str:
+        """Minuscules sans accents, caractère pour caractère : les positions trouvées
+        dans le texte replié valent dans le texte d'origine (pour l'extrait)."""
+        out = []
+        for ch in text:
+            base = unicodedata.normalize("NFD", ch)[0].lower()
+            out.append({"’": "'", "œ": "o"}.get(base, base))
+        return "".join(out)
+
+    # Poids d'une citation selon la section : l'intitulé décrit le code, « comprend »
+    # le délimite, « ne comprend pas » renvoie ailleurs (l'extrait dit où).
+    _SECTION_WEIGHT = {"intitulé": 3.0, "comprend": 2.0, "ne comprend pas": 0.5}
+
+    def _find_term(self, needle: str, context: int = 90) -> Dict[str, Tuple[float, Dict[str, str]]]:
+        """{code: (poids, citation)} des codes terminaux dont la notice cite `needle`
+        (déjà replié), sur la section la plus forte. Un mot cité en début de mot pèse
+        plus qu'une sous-chaîne (« pension » dans « suspension »)."""
+        found = {}
+        for node in map(_unfreeze_dict, self._final_notices()):
+            for key, label in self._SEARCH_SECTIONS:
+                text = node.get(key) or ""
+                pos = self._fold(text).find(needle)
+                if pos < 0:
+                    continue
+                word_start = pos == 0 or not text[pos - 1].isalnum()
+                weight = self._SECTION_WEIGHT[label] * (1.0 if word_start else 0.6)
+                start, end = max(0, pos - context), min(len(text), pos + len(needle) + context)
+                extract = " ".join(text[start:end].split())
+                found[node["CODE"]] = (
+                    weight,
+                    {
+                        "name": node.get("NAME"),
+                        "section": label,
+                        "extract": ("…" if start else "")
+                        + extract
+                        + ("…" if end < len(text) else ""),
+                    },
+                )
+                break
+        return found
+
+    def search_notices(
+        self, terms: List[str], limit: int = 12, context: int = 90
+    ) -> Dict[str, Any]:
+        """Codes terminaux dont la notice cite les termes, classés par pertinence.
+
+        Score d'un code : somme, sur les termes qu'il cite, du poids de la citation
+        (section, début de mot) multiplié par la rareté du terme (idf) — un terme cité
+        par 2 notices départage, un terme cité par 80 (« nettoyage », « vente ») presque
+        pas. Un code qui cite plusieurs termes passe donc devant un code qui n'en cite
+        qu'un. Le classement précédent (section puis ordre des codes) faisait remonter
+        81.10Y devant 81.21Y sur « nettoyage », et les fonds de pension devant 01.62Y
+        sur « pension »."""
+        n_codes = len(self._final_notices())
+        scores: Dict[str, float] = {}
+        matches: Dict[str, List[Dict[str, str]]] = {}
+        names: Dict[str, str] = {}
+        too_short, no_hit = [], []
+        for term in dict.fromkeys(t.strip() for t in terms or [] if t and t.strip()):
+            needle = self._fold(term)
+            if len(needle) < 3:
+                too_short.append(term)
+                continue
+            found = self._find_term(needle, context)
+            if not found:
+                no_hit.append(term)
+                continue
+            idf = math.log((n_codes + 1) / (len(found) + 0.5))
+            for code, (weight, citation) in found.items():
+                scores[code] = scores.get(code, 0.0) + weight * idf
+                names[code] = citation.pop("name")
+                matches.setdefault(code, []).append({"terme": term, **citation})
+        ranked = sorted(scores, key=lambda c: (-scores[c], c))[:limit]
+        out: Dict[str, Any] = {
+            "codes": [
+                {"code": c, "name": names[c], "score": round(scores[c], 1), "citations": matches[c]}
+                for c in ranked
+            ]
+        }
+        if no_hit:
+            out["sans_resultat"] = no_hit
+        if too_short:
+            out["trop_courts"] = too_short
+        return out
+
     def get_children(self, code: str) -> List[Dict[str, Any]]:
         """Retourne les enfants directs d'un code (niveau N+1)."""
         data = self._with_dotted_retry(code, self._cached_get_children)
@@ -279,13 +450,46 @@ class Graph:
         seen = set()
         while code not in seen:
             seen.add(code)
-            if self.get_code_information(code).get("is_final"):
+            info = self.get_code_information(code)
+            # Le code tel qu'il existe dans le graphe (pointé, ou résolu vers son unique
+            # sous-classe, cf. _with_dotted_retry) plutôt que la forme reçue.
+            code = info.get("code") or code
+            if info.get("is_final"):
                 return code
             children = self.get_children(code)
             if not children:
                 return code
             code = children[0]["code"]
         return code
+
+    def nearest_existing_code(self, code: str) -> Optional[str]:
+        """Le code tel qu'il existe dans le graphe, ou à défaut son plus proche ancêtre
+        existant, obtenu en tronquant le code caractère par caractère (« 47.91H », absent
+        de la NAF 2025, donne « 47.91 » ; « 70.22Z », code NAF 2008, donne « 70.22 »).
+        None si aucun préfixe n'existe.
+        """
+        while code:
+            found = self.get_code_information(code).get("code")
+            if found:
+                return found
+            code = code[:-1].rstrip(".")
+        return None
+
+    def get_leaves(self, code: str) -> List[Dict[str, Any]]:
+        """Les codes terminaux sous `code` (lui-même s'il est terminal) : `{code, name}`,
+        triés par code. Sert à faire choisir le modèle parmi de vrais codes terminaux
+        quand il a conclu sur une position intermédiaire.
+        """
+        code = self.nearest_existing_code(code)
+        if code is None:
+            return []
+        query = """
+        MATCH (node {CODE: $code})-[:HAS_CHILD*0..]->(leaf)
+        WHERE NOT (leaf)-[:HAS_CHILD]->()
+        RETURN leaf.CODE as code, leaf.NAME as name
+        ORDER BY leaf.CODE
+        """
+        return self.graph.query(query, params={"code": code})
 
     async def get_closest_codes(self, activity: str, top_k: int = 5) -> List[str]:
         retrieval = await self.db.asimilarity_search(
@@ -295,7 +499,8 @@ class Graph:
 
     def get_summary_tree(self, max_level: int) -> List[Dict[str, Any]]:
         """Retourne tous les codes de niveau 1 à `max_level` (racine exclue), triés par
-        niveau puis code, avec leur parent direct.
+        niveau puis code, avec leur parent direct (`build_summary_text` les remet en
+        ordre d'arbre à partir de `parent_code`).
 
         Sert de matière première à `build_nace_summary.py`, appelé une seule fois à la
         construction du résumé (pas un lookup à la volée) : pas de mise en cache, à la
@@ -325,6 +530,8 @@ class Graph:
         self._cached_get_siblings.cache_clear()
         self._cached_get_parent.cache_clear()
         self._cached_search_codes.cache_clear()
+        self._final_notices.cache_clear()
+        self._cached_single_char_extensions.cache_clear()
 
     # ------------------------------------------------------------------
     # get_code_information
@@ -376,6 +583,15 @@ class Graph:
     # ------------------------------------------------------------------
     # get_children
     # ------------------------------------------------------------------
+
+    @lru_cache(maxsize=0)
+    def _cached_single_char_extensions(self, code: str) -> Tuple[str, ...]:
+        query = """
+        MATCH (node)
+        WHERE node.CODE STARTS WITH $code AND size(node.CODE) = size($code) + 1
+        RETURN node.CODE as code
+        """
+        return tuple(r["code"] for r in self.graph.query(query, params={"code": code}))
 
     @lru_cache(maxsize=0)
     def _cached_get_children(self, code: str) -> Tuple[Tuple[Tuple[str, Any], ...], ...]:

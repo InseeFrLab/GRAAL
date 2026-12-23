@@ -29,7 +29,12 @@ class Text2CodeOutput(BaseModel):
 
 
 class Text2Code:
-    def __init__(self, classifier: BaseClassifier, verifier: bool = True):
+    def __init__(self, classifier: BaseClassifier, verifier: bool = False):
+        # Vérifieur désactivé par défaut : sur le golden set NAF 2025 (244 liasses
+        # triple-annotées, 300 du sous-échantillon représentatif), une fois que le
+        # classifieur consulte la notice du code retenu, MatchVerifier accepte 95 % des
+        # prédictions, ne détecte qu'une erreur sur six, et ses remplacements corrigent
+        # autant qu'ils cassent — pour ~70 s de plus par libellé (cf. eval/).
         self.classifier = classifier
 
         if verifier:
@@ -42,12 +47,14 @@ class Text2Code:
             if not isinstance(classifier_output, MatchVerificationInput):
                 raise ValueError("The classifier should return a MatchVerifierInput type.")
 
+            # MatchVerifier renvoie directement son MatchVerificationResult (cf.
+            # BaseAgent.__call__/wrap_output), pas un RunResult.
             verification_result = await self.verifier(classifier_output)
-            verifier_decision = verification_result.final_output.is_match
+            verifier_decision = verification_result.is_match
             # is_match_score est un pourcentage entier côté agent ; ce champ-ci est un
             # flottant sur [0, 1] depuis toujours, et il est lu comme tel en aval.
-            verifier_confidence = verification_result.final_output.is_match_score / 100
-            verifier_explanation = verification_result.final_output.explanation
+            verifier_confidence = verification_result.is_match_score / 100
+            verifier_explanation = verification_result.explanation
         else:
             verifier_decision = None
             verifier_confidence = None
